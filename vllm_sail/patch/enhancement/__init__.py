@@ -26,6 +26,7 @@ from vllm_sail.patch.enhancement import fused_moe_ppu
 from vllm_sail.patch.enhancement import int8_quant  # noqa: F401
 from vllm_sail.patch.enhancement import kernel_warmup  # noqa: F401
 from vllm_sail.patch.enhancement import mega_moe
+from vllm_sail.patch.enhancement import moe_routing_simulation
 from vllm_sail.patch.enhancement import triton_warmup
 from vllm_sail.patch.enhancement import modular_kernel  # noqa: F401
 from vllm_sail.patch.enhancement import online_quantization_dtype  # noqa: F401
@@ -54,3 +55,6 @@ from vllm_sail.patch.enhancement import dense  # noqa: F401
 
 from vllm_sail.patch.enhancement import fp8_quant  # noqa: F401
 from vllm_sail.patch.enhancement.models import qwen3_fused_quant  # noqa: F401
+
+# Model imports in the opt-in simulator need the ordinary adapters installed.
+moe_routing_simulation.install()

@@ -28,6 +28,8 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "SIMULATE_UNIFORM_EXPERTS": False,
+    "SIMULATE_ROUND_ROBIN_EXPERTS": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
     "USE_PLA": True,

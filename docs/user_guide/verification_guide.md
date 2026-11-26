@@ -18,6 +18,10 @@ no execution evidence for that feature.
 
 ## 1. Record the environment
 
+For controlled MoE load experiments, see
+[Synthetic MoE routing](moe_routing_simulation.md). Record its switches with the
+benchmark configuration because simulated routing changes model outputs.
+
 After following [Installation](../getting_started/installation.md), run:
 
 ```bash

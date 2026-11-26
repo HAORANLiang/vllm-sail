@@ -869,6 +869,7 @@ def test_megamoe_api_int8_pins_pre_dispatch_group_size(modules, monkeypatch):
 
 
 @pytest.mark.parametrize("tokens", [0, 3])
+@pytest.mark.parametrize("with_simulation", [False, True])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
     "mode,activation",
@@ -881,7 +882,7 @@ def test_megamoe_api_int8_pins_pre_dispatch_group_size(modules, monkeypatch):
     ],
 )
 def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
-    tokens, with_shared, mode, activation
+    tokens, with_shared, mode, activation, with_simulation, modules
 ):
     calls = []
 
@@ -997,11 +998,29 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         _transform_weights=transform_weights,
     )
     expert._kernel_kwargs = lambda: kernel_kwargs(expert)
+    if with_simulation:
+        modules(
+            "vllm.model_executor.layers.fused_moe.router.base_router",
+            get_moe_padding_mask=lambda n: "padding",
+        )
+
+        def simulate(actual_ids, actual_weights, num_experts, *, padding):
+            assert (actual_ids, actual_weights, num_experts, padding) == (
+                ids,
+                weights,
+                384,
+                "padding",
+            )
+            calls.append("simulate")
+
+        expert.num_logical_experts = 384
+        expert._routing_simulation = SimpleNamespace(apply=simulate)
     assert (
         forward(expert, hidden, weights, ids, shared if with_shared else None) is output
     )
     assert calls == [
         "sync",
+        *(["simulate"] if with_simulation else []),
         ("capture", ids),
         "transform",
         ("dtype", "i32"),

@@ -354,6 +354,18 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
                 f"MegaMoE token count {tokens} exceeds capacity {self.max_num_tokens}."
             )
         self._synchronize_first_launch()
+        simulation = getattr(self, "_routing_simulation", None)
+        if simulation is not None:
+            from vllm.model_executor.layers.fused_moe.router.base_router import (
+                get_moe_padding_mask,
+            )
+
+            simulation.apply(
+                topk_ids,
+                topk_weights,
+                self.num_logical_experts,
+                padding=get_moe_padding_mask(tokens),
+            )
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():

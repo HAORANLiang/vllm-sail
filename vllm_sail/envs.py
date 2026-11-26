@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = True
     VLLM_SAIL_USE_DEEPSELECT: bool = True
     VLLM_SAIL_MOE_BACKEND: str | None = None
+    VLLM_SAIL_SIMULATE_UNIFORM_EXPERTS: bool = False
+    VLLM_SAIL_SIMULATE_ROUND_ROBIN_EXPERTS: bool = False
     VLLM_SAIL_DENSE_BACKEND: str | None = None
     VLLM_SAIL_FUSED_GDN_DECODE: bool = True
     VLLM_SAIL_DISABLE_MOE_WNA16_CUDA: bool = False
@@ -284,6 +286,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PPU MoE group-GEMM backend. Unset means "pick the best available",
     # which is why `is_set()` is meaningful here.
     "VLLM_SAIL_MOE_BACKEND": _choice("VLLM_SAIL_MOE_BACKEND", None, GEMM_BACKENDS),
+    # Benchmark-only overrides of logical expert IDs and weights, matching
+    # SGLang's routing simulation. These change model outputs, unlike EPLB.
+    "VLLM_SAIL_SIMULATE_UNIFORM_EXPERTS": _bool(
+        "VLLM_SAIL_SIMULATE_UNIFORM_EXPERTS", False
+    ),
+    "VLLM_SAIL_SIMULATE_ROUND_ROBIN_EXPERTS": _bool(
+        "VLLM_SAIL_SIMULATE_ROUND_ROBIN_EXPERTS", False
+    ),
     # PPU dense-GEMM backend for quantized linear layers.
     "VLLM_SAIL_DENSE_BACKEND": _choice("VLLM_SAIL_DENSE_BACKEND", None, GEMM_BACKENDS),
     # Disable / force the wna16 CUDA MoE kernel on PPU. Both exist because the
