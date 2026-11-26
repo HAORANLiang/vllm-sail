@@ -546,7 +546,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
     # ---- output projection (v1.1, PPU emulation reality) -------------------
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(
+        self, act_dtype: torch.dtype | None = None
+    ) -> None:
         """Select the projection after the linear loaders finalize wo_a."""
         self._uses_channelwise_o_proj = False
         weight = self.wo_a.weight

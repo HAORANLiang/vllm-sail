@@ -984,7 +984,8 @@ def test_loaded_wo_a_selects_attention_output_format(
             else SimpleNamespace(shape=scale_shape, dtype=getattr(torch, scale_dtype))
         ),
     )
-    layer.process_weights_after_loading(torch.bfloat16)
+    # v0.34 finalize_model_weights invokes module hooks with no arguments.
+    layer.process_weights_after_loading()
     assert layer._uses_channelwise_o_proj is expected
     args = gate.module._output_scale_args(layer._uses_channelwise_o_proj)
     assert args["num_per_channels"] == (4096 if expected else 32)
