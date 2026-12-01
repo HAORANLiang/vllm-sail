@@ -236,9 +236,9 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: bash
         env:
-          CI_RUNTIME_IMAGE: download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
         run: |
-          printf 'PPU_CI_RUNTIME_IMAGE=%s\n' "$CI_RUNTIME_IMAGE" >> "$GITHUB_ENV"
+          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
       - name: Run recipe model sanity and micro-E2E in the PPU runtime container
         id: recipe

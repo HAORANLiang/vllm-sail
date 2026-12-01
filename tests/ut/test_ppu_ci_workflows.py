@@ -769,7 +769,19 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         call["outputs"]["ready_epoch"]["value"]
         == "${{ jobs.build.outputs.ready_epoch }}"
     )
-    assert set(config["jobs"]) == {"build"}
+    assert set(config["jobs"]) == {"resolve-image", "build"}
+    resolve_image = config["jobs"]["resolve-image"]
+    assert resolve_image["runs-on"] == "ubuntu-latest"
+    assert resolve_image["outputs"] == {
+        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
+        "allow_registry_credentials": (
+            "${{ steps.images.outputs.allow_registry_credentials }}"
+        ),
+    }
+    assert all(
+        step.get("if") == "github.event_name != 'pull_request'"
+        for step in resolve_image["steps"]
+    )
     build = config["jobs"]["build"]
     # The controller identifies successful wheel builds by the leaf job name on retry.
     assert build["name"] == "PPU wheel build"
@@ -782,7 +794,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         "tag": "${{ steps.source.outputs.tag }}",
     }
     assert "if" not in build
-    assert "needs" not in build
+    assert build["needs"] == "resolve-image"
     image_id = next(
         step for step in build["steps"] if step.get("id") == "build-image-id"
     )

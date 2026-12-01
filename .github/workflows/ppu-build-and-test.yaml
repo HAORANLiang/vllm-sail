@@ -131,9 +131,11 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: bash
         env:
-          CI_RUNTIME_IMAGE: download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f
+          EXPECTED_SHA: ${{ github.sha }}
+          TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          printf 'PPU_CI_RUNTIME_IMAGE=%s\n' "$CI_RUNTIME_IMAGE" >> "$GITHUB_ENV"
+          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
       - name: Resolve the CUDA-compatible PPU runtime
         id: image

@@ -25,6 +25,7 @@ CI_REUSE_FILES = set(
     ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
     ".github/workflows/_ppu-upstream-reuse.yaml "
     "scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
+    "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py "
     "scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py "
     "scripts/ci/ppu_recipe_runner.py "

@@ -422,10 +422,17 @@ def test_image_build_captures_the_pinned_image_stack_before_building():
 def test_ci_uses_workflow_configured_build_and_runtime_image():
     import yaml
 
+    from scripts.ci import ppu_ci_images
+
     ops_build_image = (
         "download.t-head.cn/docker_release/pytorch@sha256:"
         "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
     )
+    image = str(ppu_ci_images.load_ci_images()["runtime_image"])
+    for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+        assert image not in wf_path.read_text(), (
+            f"{wf_path.name} must read runtime_image from scripts/ci/ppu_ci_images.json"
+        )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     inputs = yaml.safe_load((WORKFLOW.parent / "ppu-ops-tests.yaml").read_text())[True][
         "workflow_dispatch"
@@ -434,14 +441,35 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     assert inputs["build_image"]["default"] == ops_build_image
     assert inputs["ops_image"]["required"] is True
     assert "default" not in inputs["ops_image"]
+    resolve_job = workflow["jobs"]["resolve-image"]
+    assert "if" not in resolve_job
+    assert resolve_job["outputs"] == {
+        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
+        "allow_registry_credentials": (
+            "${{ steps.images.outputs.allow_registry_credentials }}"
+        ),
+    }
+    assert resolve_job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert resolve_job["steps"][0]["with"]["persist-credentials"] is False
+    assert all(
+        step.get("if") == "github.event_name != 'pull_request'"
+        for step in resolve_job["steps"]
+    )
+    load_step = next(
+        step for step in resolve_job["steps"] if step.get("id") == "images"
+    )
+    assert load_step["env"] == {"BUILD_IMAGE_OVERRIDE": "${{ inputs.build_image }}"}
+    assert '--build-image-override "$BUILD_IMAGE_OVERRIDE"' in load_step["run"]
     build = workflow["jobs"]["build"]
-    image = "download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f"
+    assert build["needs"] == "resolve-image"
+    resolved_ref = "needs.resolve-image.outputs.runtime_image"
+    creds_ref = "needs.resolve-image.outputs.allow_registry_credentials == 'true'"
     build_image = build["container"]["image"]
     assert "inputs.build_image ||" in build_image
     assert (
         f"(github.event_name == 'pull_request' && '{ops_build_image}')" in build_image
     )
-    assert f"|| '{image}'" in build_image
+    assert f"|| {resolved_ref}" in build_image
     assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
     for field, secret in (
         ("username", "ci_registry_username"),
@@ -453,8 +481,9 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
             in credentials
         )
+        assert creds_ref in credentials
         assert (
-            f"(inputs.build_image == '' || inputs.build_image == '{image}')"
+            f"(inputs.build_image == '' || ({resolved_ref} != '' && inputs.build_image == {resolved_ref}))"
             in credentials
         )
         assert f"&& secrets.{secret} || ''" in credentials
@@ -481,27 +510,50 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
             "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
         }
-    for name in (
+    trusted_checkout_workflows = {
+        "_ppu-recipe-model-sanity.yaml",
+        "ppu-accuracy-nightly.yaml",
+        "ppu-build-and-test.yaml",
+    }
+    leaf_script_workflows = {
         "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
         "_ppu-model-tests.yaml",
         "_ppu-pin-ut.yaml",
         "_ppu-recipe-fast-sanity.yaml",
-        "_ppu-recipe-model-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
-        "ppu-accuracy-nightly.yaml",
-        "ppu-build-and-test.yaml",
-    ):
+    }
+    leaf_scripts = set()
+    for name in sorted(trusted_checkout_workflows | leaf_script_workflows):
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
-        set_image = next(
-            step
+        job_with_image, set_image = next(
+            (job, step)
             for job in runtime_workflow["jobs"].values()
             for step in job.get("steps", [])
             if step.get("name") == "Set the CI runtime image"
         )
         assert set_image["if"] == "github.event_name != 'pull_request'"
-        assert set_image["env"] == {"CI_RUNTIME_IMAGE": image}
-        assert "PPU_CI_RUNTIME_IMAGE=%s" in set_image["run"]
+        if name in trusted_checkout_workflows:
+            trusted_checkout = next(
+                step
+                for step in job_with_image["steps"]
+                if step.get("name") == "Check out trusted CI scripts"
+            )
+            assert "if" not in trusted_checkout
+            assert "TRUSTED_DIR" in set_image["env"]
+            assert (
+                'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"'
+                in set_image["run"]
+            )
+        else:
+            assert set_image["uses"] == "actions/github-script@v7"
+            assert set_image["with"]["retries"] == 3
+            script_body = set_image["with"]["script"]
+            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "ref: context.sha" in script_body
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
+            leaf_scripts.add(script_body)
+    assert len(leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
     assert pipeline["jobs"]["build"]["secrets"] == {
@@ -526,6 +578,193 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         triggers = yaml.safe_load((WORKFLOW.parent / name).read_text())[True]
         for trigger in triggers.values():
             assert "image" not in trigger["inputs"]
+
+
+def test_ppu_ci_images_cli_and_js_parity(tmp_path):
+    import base64
+    import json
+    import shutil
+
+    import yaml
+
+    from scripts.ci import ppu_ci_images
+
+    checked_in = ppu_ci_images.load_ci_images()
+    assert checked_in["schema"] == 1
+    checked_in_ref = str(checked_in["runtime_image"])
+    matching_files = [
+        path.relative_to(ROOT).as_posix()
+        for path in (
+            *sorted((ROOT / ".github").rglob("*")),
+            *sorted((ROOT / "scripts").rglob("*")),
+            *sorted((ROOT / "tests" / "ut").rglob("*.py")),
+        )
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and checked_in_ref in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert matching_files == ["scripts/ci/ppu_ci_images.json"]
+
+    out_file = tmp_path / "github_output"
+    env_file = tmp_path / "github_env"
+    rc = ppu_ci_images.main(
+        [
+            "--github-output",
+            str(out_file),
+            "--build-image-override",
+            "",
+            "--github-env",
+            str(env_file),
+        ]
+    )
+    assert rc == 0
+    assert out_file.read_text() == (
+        f"runtime_image={checked_in_ref}\nallow_registry_credentials=true\n"
+    )
+    assert env_file.read_text() == f"PPU_CI_RUNTIME_IMAGE={checked_in_ref}\n"
+
+    exact_out = tmp_path / "github_output_exact"
+    assert (
+        ppu_ci_images.main(
+            [
+                "--github-output",
+                str(exact_out),
+                "--build-image-override",
+                checked_in_ref,
+            ]
+        )
+        == 0
+    )
+    assert "allow_registry_credentials=true\n" in exact_out.read_text()
+
+    case_mismatch = checked_in_ref[:-1] + checked_in_ref[-1].swapcase()
+    assert case_mismatch != checked_in_ref
+    mismatch_out = tmp_path / "github_output_case_mismatch"
+    assert (
+        ppu_ci_images.main(
+            [
+                "--github-output",
+                str(mismatch_out),
+                "--build-image-override",
+                case_mismatch,
+            ]
+        )
+        == 0
+    )
+    assert "allow_registry_credentials=false\n" in mismatch_out.read_text()
+
+    valid_refs = [
+        checked_in_ref,
+        "registry.internal:5000/team/vllm-nightly:main_20261201",
+        "registry:5000/team/vllm-nightly:main_20261201",
+        "localhost/team/vllm:dev_1",
+        "download.t-head.cn/docker_test/vllm@sha256:" + "a" * 64,
+    ]
+    for ref in valid_refs:
+        assert ppu_ci_images.validate_runtime_image(ref) == ref
+
+    long_repo = "download.t-head.cn/" + ("a" * 245)
+    assert len(long_repo) > 255
+    invalid_payloads = [
+        {"schema": 2, "runtime_image": valid_refs[0]},
+        {"schema": True, "runtime_image": valid_refs[0]},
+        {"schema": 1, "runtime_image": valid_refs[0], "extra": "nope"},
+        {"schema": 1, "runtime_image": ""},
+        {"schema": 1, "runtime_image": "download.t-head.cn/docker_test/vllm"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/docker_test/vllm:bad:tag"},
+        {"schema": 1, "runtime_image": "download/docker_test/vllm:v1"},
+        {
+            "schema": 1,
+            "runtime_image": "download/docker_test/vllm@sha256:" + "a" * 64,
+        },
+        {"schema": 1, "runtime_image": f"{long_repo}:v1"},
+        {"schema": 1, "runtime_image": f"{long_repo}@sha256:" + "a" * 64},
+        {"schema": 1, "runtime_image": "download.t-head.cn:0/docker_test/vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn:70000/docker_test/vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/../vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn//vllm:v1"},
+        {"schema": 1, "runtime_image": "UpperCase.example/vllm:v1"},
+        {"schema": 1, "runtime_image": "vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/vllm@sha256:short"},
+        {
+            "schema": 1,
+            "runtime_image": "download.t-head.cn/vllm:tag@sha256:" + "a" * 64,
+        },
+        {"schema": 1, "runtime_image": "download.t-head.cn/vllm:v1\nINJECT=1"},
+    ]
+    for idx, bad in enumerate(invalid_payloads):
+        cfg = tmp_path / f"bad-{idx}.json"
+        cfg.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ppu_ci_images.load_ci_images(cfg)
+
+    node = shutil.which("node")
+    if node is not None:
+        leaf_wf = yaml.safe_load((WORKFLOW.parent / "_ppu-pin-ut.yaml").read_text())
+        js_body = next(
+            step["with"]["script"]
+            for step in leaf_wf["jobs"]["pin-unit-tests"]["steps"]
+            if step.get("name") == "Set the CI runtime image"
+        )
+        harness = tmp_path / "run_step.mjs"
+        harness.write_text(
+            "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
+            "const sha = process.env.CTX_SHA;\n"
+            "let exported = null;\n"
+            "const context = { sha, repo: { owner: 'vllm-project', repo: 'vllm-sail' } };\n"
+            "const github = { rest: { repos: { getContent: async (args) => {\n"
+            "  if (args.ref !== sha || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
+            "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
+            "} } } };\n"
+            "const core = { exportVariable: (k, v) => { exported = `${k}=${v}`; } };\n"
+            f"await (async () => {{\n{js_body}\n}})();\n"
+            "console.log(exported);\n",
+            encoding="utf-8",
+        )
+        for ref in valid_refs:
+            payload = json.dumps({"schema": 1, "runtime_image": ref}).encode("utf-8")
+            proc = subprocess.run(
+                [node, str(harness)],
+                env={
+                    **os.environ,
+                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                    "CTX_SHA": "f" * 40,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}"
+
+        for bad in invalid_payloads:
+            payload = json.dumps(bad).encode("utf-8")
+            proc = subprocess.run(
+                [node, str(harness)],
+                env={
+                    **os.environ,
+                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                    "CTX_SHA": "f" * 40,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0
+        bad_sha_proc = subprocess.run(
+            [node, str(harness)],
+            env={
+                **os.environ,
+                "PAYLOAD_B64": base64.b64encode(
+                    json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode()
+                ).decode("ascii"),
+                "CTX_SHA": "refs/heads/main",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_sha_proc.returncode != 0
 
 
 def test_cpu_and_pin_ut_use_complementary_full_directory_selections():

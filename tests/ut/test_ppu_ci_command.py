@@ -2176,13 +2176,18 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         from scripts.ci.ppu_wheel_manifest import UPSTREAM_BUILD_INPUTS
 
         pin = ".github/vllm-main-verified.commit"
-        base.extend(tree_entry(path) for path in (pin, *UPSTREAM_BUILD_INPUTS))
+        extra_inputs = (
+            "scripts/ci/ppu_ci_images.json",
+            "scripts/ci/ppu_ci_images.py",
+            *UPSTREAM_BUILD_INPUTS,
+        )
+        base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
             tree_entry(
                 pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
             ),
-            *(tree_entry(path) for path in UPSTREAM_BUILD_INPUTS),
+            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])

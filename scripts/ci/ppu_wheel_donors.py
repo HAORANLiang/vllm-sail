@@ -147,7 +147,12 @@ def on_default_branch(controller, source):
 
 
 def upstream_inputs_match(controller, source, candidate):
-    paths = (".github/vllm-main-verified.commit", *UPSTREAM_BUILD_INPUTS)
+    paths = (
+        ".github/vllm-main-verified.commit",
+        "scripts/ci/ppu_ci_images.json",
+        "scripts/ci/ppu_ci_images.py",
+        *UPSTREAM_BUILD_INPUTS,
+    )
     source_tree = controller.tree_entries(source)
     candidate_tree = controller.tree_entries(candidate)
     return all(
