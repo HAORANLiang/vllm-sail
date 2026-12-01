@@ -767,6 +767,42 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         assert bad_sha_proc.returncode != 0
 
 
+def test_ppu_ci_images_python36_host_compat():
+    import ast
+
+    script_path = ROOT / "scripts/ci/ppu_ci_images.py"
+    source = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(script_path), feature_version=(3, 6))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            assert all(alias.name != "annotations" for alias in node.names)
+
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            annotations = [
+                arg.annotation
+                for arg in [
+                    *getattr(node.args, "posonlyargs", []),
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                if arg.annotation is not None
+            ]
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                annotations.append(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                annotations.append(node.args.kwarg.annotation)
+            if node.returns is not None:
+                annotations.append(node.returns)
+
+            for ann in annotations:
+                for sub in ast.walk(ann):
+                    assert not isinstance(sub, ast.Subscript)
+                    assert not (
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                    )
+
+
 def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     import shlex
 

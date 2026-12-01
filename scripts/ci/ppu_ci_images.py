@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate and export the single-source PPU CI runtime image configuration."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import re
@@ -82,7 +80,7 @@ def validate_runtime_image(value: object) -> str:
     return value
 
 
-def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, object]:
+def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict:
     """Load and validate ``ppu_ci_images.json``."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or set(raw) != {"schema", "runtime_image"}:
@@ -102,7 +100,7 @@ def _append_kv(target: Path, key: str, value: str) -> None:
         handle.write(f"{key}={value}\n")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv=None) -> int:
     """CLI entrypoint for GitHub Actions and local validation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
