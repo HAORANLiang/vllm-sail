@@ -211,6 +211,31 @@ jobs:
       - name: Record runtime preflight completion
         id: ready
         run: printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up isolated checkout directories
+        if: always() && steps.workspace.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          SOURCE_REL: ${{ steps.workspace.outputs.source_rel }}
+          TRUSTED_REL: ${{ steps.workspace.outputs.trusted_rel }}
+        run: |
+          : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}"; do
+            [[ -n "$rel" ]] || continue
+            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
+              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              continue
+            fi
+            target="${GITHUB_WORKSPACE}/${rel}"
+            if [[ -d "$target" && ! -L "$target" ]]; then
+              chmod -R u+w -- "$target" 2>/dev/null || true
+            fi
+            if [[ -e "$target" || -L "$target" ]]; then
+              rm -rf -- "$target"
+            fi
+          done
+
   build:
     needs: runtime-image
     if: >-

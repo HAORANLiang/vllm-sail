@@ -495,6 +495,29 @@ jobs:
           fi
           printf 'image_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Clean up isolated checkout directories
+        if: always() && steps.workspace.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          TRUSTED_REL: ${{ steps.workspace.outputs.trusted_rel }}
+        run: |
+          : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
+          for rel in "${TRUSTED_REL:-}"; do
+            [[ -n "$rel" ]] || continue
+            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
+              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              continue
+            fi
+            target="${GITHUB_WORKSPACE}/${rel}"
+            if [[ -d "$target" && ! -L "$target" ]]; then
+              chmod -R u+w -- "$target" 2>/dev/null || true
+            fi
+            if [[ -e "$target" || -L "$target" ]]; then
+              rm -rf -- "$target"
+            fi
+          done
+
   accuracy:
     name: Accuracy ${{ matrix.model }}
     needs: [build, select, resolve-image]

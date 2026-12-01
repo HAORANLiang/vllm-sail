@@ -3494,7 +3494,9 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert download["with"]["run-id"] == "${{ inputs.build_run_id }}"
     assert download["with"]["name"] == "ppu-wheels-${{ inputs.build_run_id }}"
-    upload = job["steps"][-1]
+    upload = next(
+        s for s in job["steps"] if s.get("uses") == "actions/upload-artifact@v4"
+    )
     assert upload["if"] == "always()"
     assert upload["uses"] == "actions/upload-artifact@v4"
     assert "github.run_attempt" in upload["with"]["name"]
@@ -4268,3 +4270,185 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         "stray 'ppu-serving/v1' recipe file(s) outside tests/ppu/recipes/*.yaml: "
         "configs/copied-model.yaml"
     ) in (stray_res.stdout + stray_res.stderr)
+
+
+def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
+    pattern = re.compile(
+        r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_]+)\s*\}\}$"
+    )
+    discovered = {}
+    for wf_path in sorted(WORKFLOWS.glob("*.y*ml")):
+        wf = workflow(wf_path.name)
+        for job_id, job in wf.get("jobs", {}).items():
+            if "steps" not in job:
+                continue
+            refs = []
+            for checkout in checkouts(job):
+                checkout_path = checkout.get("with", {}).get("path", "")
+                match = pattern.fullmatch(str(checkout_path))
+                if match:
+                    refs.append((match.group(1), match.group(2)))
+            if refs:
+                setup_ids = {setup_id for setup_id, _ in refs}
+                assert len(setup_ids) == 1
+                discovered[(wf_path.name, job_id)] = (
+                    next(iter(setup_ids)),
+                    tuple(rel_key for _, rel_key in refs),
+                )
+
+    expected = {
+        ("_ppu-accuracy-tests.yaml", "accuracy"): (
+            "runtime",
+            ("source_rel", "trusted_rel"),
+        ),
+        ("_ppu-kernel-perf.yaml", "kernel-perf"): ("runtime", ("source_rel",)),
+        ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel",)),
+        ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
+            "runtime",
+            ("source_rel", "upstream_rel"),
+        ),
+        ("_ppu-recipe-fast-sanity.yaml", "sanity"): ("runtime", ("source_rel",)),
+        ("_ppu-recipe-model-sanity.yaml", "sanity"): (
+            "runtime",
+            ("source_rel", "trusted_rel"),
+        ),
+        ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
+            "runtime",
+            ("source_rel", "upstream_rel"),
+        ),
+        ("ppu-accuracy-nightly.yaml", "resolve-image"): (
+            "workspace",
+            ("trusted_rel",),
+        ),
+        ("ppu-build-and-test.yaml", "runtime-image"): (
+            "workspace",
+            ("source_rel", "trusted_rel"),
+        ),
+    }
+    custom_cleanup = {
+        ("upstream-canary.yaml", "ppu-probe-smoke"): ("runtime", ("source_rel",)),
+    }
+    assert discovered == {**expected, **custom_cleanup}
+
+    for (wf_name, job_id), (setup_id, rel_keys) in expected.items():
+        job = workflow(wf_name)["jobs"][job_id]
+        cleanup = job["steps"][-1]
+        assert cleanup["name"] == "Clean up isolated checkout directories"
+        assert cleanup["if"] == f"always() && steps.{setup_id}.outcome == 'success'"
+        assert cleanup.get("continue-on-error") is True
+        assert cleanup.get("shell") == "bash"
+        assert "${{" not in cleanup["run"]
+        env_values = set(cleanup.get("env", {}).values())
+        for rel_key in rel_keys:
+            assert f"${{{{ steps.{setup_id}.outputs.{rel_key} }}}}" in env_values
+
+    canary_job = workflow("upstream-canary.yaml")["jobs"]["ppu-probe-smoke"]
+    canary_cleanup = canary_job["steps"][-1]
+    assert canary_cleanup["name"] == "Remove temporary runner directories"
+    assert canary_cleanup["if"] == "always()"
+    assert (
+        canary_cleanup.get("env", {}).get("SOURCE_DIR")
+        == "${{ steps.runtime.outputs.source }}"
+    )
+    assert '"${SOURCE_DIR:-}"' in canary_cleanup["run"]
+    assert 'rm -rf "${cleanup_dirs[@]}"' in canary_cleanup["run"]
+
+
+def test_isolated_checkout_cleanup_step_removes_only_owned_ppu_dirs(tmp_path):
+    cleanup = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"][-1]
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside = tmp_path / "outside-sentinel.txt"
+    outside.write_text("keep", encoding="utf-8")
+
+    owned_source = ws / ".ppu-recipe-source-45926894412-1"
+    ro_subdir = owned_source / "readonly-dir"
+    ro_subdir.mkdir(parents=True)
+    ro_file = ro_subdir / "artifact.txt"
+    ro_file.write_text("stale", encoding="utf-8")
+    (owned_source / "escape-link").symlink_to(outside)
+
+    owned_trusted = ws / ".ppu-recipe-trusted-45926894412-1"
+    owned_trusted.mkdir()
+    (owned_trusted / "marker.txt").write_text("trusted", encoding="utf-8")
+
+    sibling = ws / ".ppu-recipe-source-99999999999-1"
+    sibling.mkdir()
+    (sibling / "active.txt").write_text("active", encoding="utf-8")
+
+    keep_me = ws / "keep-me"
+    keep_me.mkdir()
+    (keep_me / "data.txt").write_text("preserve", encoding="utf-8")
+
+    dot_git = ws / ".git"
+    dot_git.mkdir()
+    (dot_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    ro_file.chmod(0o444)
+    ro_subdir.chmod(0o555)
+    try:
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cleanup["run"]],
+            env={
+                **os.environ,
+                "GITHUB_WORKSPACE": str(ws),
+                "SOURCE_REL": owned_source.name,
+                "TRUSTED_REL": owned_trusted.name,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res.returncode == 0
+        assert not owned_source.exists()
+        assert not owned_trusted.exists()
+        assert outside.read_text(encoding="utf-8") == "keep"
+        assert (sibling / "active.txt").read_text(encoding="utf-8") == "active"
+        assert (keep_me / "data.txt").read_text(encoding="utf-8") == "preserve"
+        assert dot_git.is_dir()
+
+        # Re-running when directories are already absent must succeed cleanly.
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cleanup["run"]],
+            env={
+                **os.environ,
+                "GITHUB_WORKSPACE": str(ws),
+                "SOURCE_REL": "",
+                "TRUSTED_REL": owned_trusted.name,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        # Unsafe or unexpected paths must be ignored without deleting anything.
+        for bad_rel in (
+            "",
+            "..",
+            "../outside-sentinel.txt",
+            ".git",
+            "foo/bar",
+            ".ppu-bad/nested",
+        ):
+            bad_res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", cleanup["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_WORKSPACE": str(ws),
+                    "SOURCE_REL": bad_rel,
+                    "TRUSTED_REL": "",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if bad_rel:
+                assert "Skipping unexpected checkout path" in bad_res.stderr
+            assert ws.is_dir()
+            assert dot_git.is_dir()
+            assert keep_me.is_dir()
+            assert outside.read_text(encoding="utf-8") == "keep"
+    finally:
+        for path, mode in ((ro_subdir, 0o755), (ro_file, 0o644)):
+            if path.exists():
+                path.chmod(mode)
