@@ -3366,8 +3366,10 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("tp1", None, "zhenwu_m890"),
     ]
     no_override_bf16 = copy.deepcopy(qwen_doc)
+    no_override_bf16["variants"] = {"default": {"precision": "bf16"}}
     no_override_bf16["presets"] = {
         "prefill": {"args": ["--max-num-batched-tokens", "8192"]},
         "decode": {
@@ -3397,6 +3399,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     # 1b. Portable BF16 recipe with M890 and 810E presets + hardware_overrides passes
     #     structure validation, parser checks, catalog expansion, and hardware-aware policies.
     small_bf16 = copy.deepcopy(qwen_doc)
+    small_bf16["variants"] = {"default": {"precision": "bf16"}}
     small_bf16["model"]["model_id"] = "Qwen/Qwen3-8B"
     small_bf16["ppu"]["hf_model_id"] = "Qwen/Qwen3-8B"
     small_bf16["ppu"]["assets"] = {"model": "qwen3-8b", "tokenizer": "qwen3-8b"}
