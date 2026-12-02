@@ -27,6 +27,7 @@ class RowSlice:
     def __init__(self, rows, start=0):
         self.rows = rows
         self.start = start
+        self.shape = (len(rows) - start,)
 
     def __getitem__(self, key):
         assert isinstance(key, slice) and key.stop is None and key.step is None
@@ -110,9 +111,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     )
     modules("vllm.utils.math_utils", round_up=lambda x, y: -(-x // y) * y)
     modules("vllm.v1.worker.workspace", current_workspace_manager=lambda: None)
-    modules(
-        "vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: ppu)
-    )
+    modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: ppu))
     modules(
         "vllm.forward_context",
         get_forward_context=lambda: SimpleNamespace(attn_metadata=metadata),
@@ -126,11 +125,11 @@ def test_mega_attention_initializes_only_padding_after_upstream(
 
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
     attn = module.PPUDeepseekV4MegaAttnAttention()
+    # Exercise the caller-owned path (also used by partial graph replay).
+    attn._can_rebind_decode_output = lambda context: False
     attn.swa_cache_layer = SimpleNamespace(prefix="layer.swa")
-    output = QuantizedOutput(
-        [float("nan")] * capacity, [float("nan")] * capacity
-    )
-    q, kv, positions = object(), object(), object()
+    output = QuantizedOutput([float("nan")] * capacity, [float("nan")] * capacity)
+    q, kv, positions = SimpleNamespace(shape=(capacity, 64)), object(), object()
     attn.forward_mqa(q, kv, positions, output)
 
     # Upstream forward always runs exactly once, unconditionally.
