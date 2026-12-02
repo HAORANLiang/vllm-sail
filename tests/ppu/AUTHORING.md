@@ -93,6 +93,9 @@ models and frameworks:
 Specialized single-node slots already in use by existing recipes (`dp_ep_low_latency`,
 `prefill_long`, `eval_longctx`, `decode_nographs`, `tp8`) remain accepted for
 compatibility; prefer the canonical four-scenario vocabulary above for new models.
+Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
+long-context serving overrides distinct from the variant baseline and `prefill`
+slot—empty or no-op placeholder declarations are rejected by validation.
 
 ### Placeholder Validation Contract
 

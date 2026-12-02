@@ -187,6 +187,7 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "tp8",
     }
 )
+LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -4173,6 +4174,150 @@ def _validate_flag_list(
                 )
 
 
+_HUMAN_READABLE_INT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgGtT])$")
+_DECIMAL_INT_MULTIPLIERS: dict[str, int] = {
+    "k": 10**3,
+    "m": 10**6,
+    "g": 10**9,
+    "t": 10**12,
+}
+_BINARY_INT_MULTIPLIERS: dict[str, int] = {
+    "K": 2**10,
+    "M": 2**20,
+    "G": 2**30,
+    "T": 2**40,
+}
+_HUMAN_READABLE_INT_OR_AUTO_FLAGS = frozenset({"--max-model-len"})
+_HUMAN_READABLE_INT_FLAGS = frozenset(
+    {
+        "--kv-cache-memory-bytes",
+        "--max-num-batched-tokens",
+        "--max-num-queued-tokens",
+        "--max-num-scheduled-tokens",
+        "--safetensors-prefetch-block-size",
+    }
+)
+_INT_FLAGS = frozenset(
+    {
+        "--api-server-count",
+        "--block-size",
+        "--cpu-distributed-timeout-seconds",
+        "--data-parallel-rank",
+        "--data-parallel-rpc-port",
+        "--data-parallel-size",
+        "--data-parallel-size-local",
+        "--data-parallel-start-rank",
+        "--data-parallel-supervisor-port",
+        "--distributed-timeout-seconds",
+        "--grpc-port",
+        "--master-port",
+        "--max-num-seqs",
+        "--nnodes",
+        "--node-rank",
+        "--pipeline-parallel-size",
+        "--port",
+        "--prefill-context-parallel-size",
+        "--seed",
+        "--tensor-parallel-size",
+    }
+)
+_FLOAT_FLAGS = frozenset({"--gpu-memory-utilization"})
+
+
+def _parse_human_readable_int(raw: str) -> int:
+    """Parse vLLM human-readable integers (decimal k/m/g/t, binary K/M/G/T, or plain int)."""
+    text = raw.strip()
+    match = _HUMAN_READABLE_INT_RE.fullmatch(text)
+    if match:
+        number, suffix = match.groups()
+        if suffix in _DECIMAL_INT_MULTIPLIERS:
+            return int(float(number) * _DECIMAL_INT_MULTIPLIERS[suffix])
+        return int(number) * _BINARY_INT_MULTIPLIERS[suffix]
+    return int(text)
+
+
+def _parse_human_readable_int_or_auto(raw: str) -> int:
+    """Parse vLLM ``--max-model-len`` values where ``auto`` and ``-1`` are equivalent."""
+    text = raw.strip()
+    if text == "-1" or text.lower() == "auto":
+        return -1
+    return _parse_human_readable_int(text)
+
+
+def _canonical_flag_value(flag: str, val: str | None) -> str | None:
+    if val is None:
+        return None
+    if flag in JSON_FLAGS:
+        return json.dumps(json.loads(val), separators=(",", ":"), sort_keys=True)
+    try:
+        if flag in _HUMAN_READABLE_INT_OR_AUTO_FLAGS:
+            return str(_parse_human_readable_int_or_auto(val))
+        if flag in _HUMAN_READABLE_INT_FLAGS:
+            return str(_parse_human_readable_int(val))
+        if flag in _INT_FLAGS:
+            return str(int(val.strip()))
+        if flag in _FLOAT_FLAGS:
+            return repr(0.0 + float(val.strip()))
+    except ValueError:
+        return val
+    return val
+
+
+def _canonical_serving_signature(
+    resolved: Mapping[str, Any],
+) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]]:
+    """Normalize resolved flags and server_env for semantic no-op comparison."""
+    parsed_flags: dict[str, str | None] = {
+        flag: _canonical_flag_value(flag, val)
+        for flag, val, _ in _parse_flag_entries(list(resolved["flags"]))
+    }
+    return (
+        tuple(sorted(parsed_flags.items())),
+        tuple(sorted(dict(resolved["server_env"]).items())),
+    )
+
+
+def _validate_non_noop_long_context_presets(
+    expanded_entries: Sequence[tuple[str, str | None, str, Mapping[str, Any]]],
+    *,
+    context: str,
+) -> None:
+    baseline_by_target: dict[
+        tuple[str, str],
+        tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]],
+    ] = {}
+    prefill_by_target: dict[
+        tuple[str, str],
+        tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]],
+    ] = {}
+    for vname, pname, target_hw, resolved in expanded_entries:
+        sig = _canonical_serving_signature(resolved)
+        if pname is None:
+            baseline_by_target[(vname, target_hw)] = sig
+        elif pname == "prefill":
+            prefill_by_target[(vname, target_hw)] = sig
+
+    for vname, pname, target_hw, resolved in expanded_entries:
+        if pname not in LONG_CONTEXT_PRESET_SLOTS:
+            continue
+        target = (vname, target_hw)
+        sig = _canonical_serving_signature(resolved)
+        if target in baseline_by_target and sig == baseline_by_target[target]:
+            raise ValidationError(
+                f"{context}.presets.{pname}: no-op long-context preset for "
+                f"variant={vname!r}, hardware={target_hw!r} resolves to the same "
+                f"(flags, server_env) as the variant baseline; declare {pname!r} "
+                "only when it adds actual long-context serving overrides"
+            )
+        if target in prefill_by_target and sig == prefill_by_target[target]:
+            raise ValidationError(
+                f"{context}.presets.{pname}: no-op long-context preset for "
+                f"variant={vname!r}, hardware={target_hw!r} resolves to the same "
+                f"(flags, server_env) as preset 'prefill'; declare {pname!r} "
+                "only when it adds actual long-context serving overrides"
+            )
+
+
 def validate_serving_recipe_structure(
     recipe: dict[str, Any],
     *,
@@ -4643,18 +4788,26 @@ def validate_serving_recipe_structure(
             )
 
     if validate_expansions and ppu["framework"] == "vllm":
-        for vname, pname, target_hw in _iter_variant_preset_targets(
-            recipe, context=context
-        ):
-            _resolve_recipe_from_doc(
-                recipe,
-                recipe_label=context,
-                variant=vname,
-                hardware=target_hw,
-                preset=pname,
-                cache=None,
-                base_env={},
+        expanded_entries = [
+            (
+                vname,
+                pname,
+                target_hw,
+                _resolve_recipe_from_doc(
+                    recipe,
+                    recipe_label=context,
+                    variant=vname,
+                    hardware=target_hw,
+                    preset=pname,
+                    cache=None,
+                    base_env={},
+                ),
             )
+            for vname, pname, target_hw in _iter_variant_preset_targets(
+                recipe, context=context
+            )
+        ]
+        _validate_non_noop_long_context_presets(expanded_entries, context=context)
 
 
 def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None:
@@ -5078,6 +5231,7 @@ def iter_recipe_catalog_entries(
     recipe: dict[str, Any] | None = None,
     *,
     allow_internal_visibility: bool = False,
+    validate_long_context_presets: bool = True,
 ) -> list[dict[str, Any]]:
     """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
@@ -5108,6 +5262,19 @@ def iter_recipe_catalog_entries(
                 "hardware": target_hw,
                 "resolved": resolved,
             }
+        )
+    if validate_long_context_presets and rdoc.get("ppu", {}).get("framework") == "vllm":
+        _validate_non_noop_long_context_presets(
+            [
+                (
+                    item["variant"],
+                    item["preset"],
+                    item["hardware"],
+                    item["resolved"],
+                )
+                for item in entries
+            ],
+            context=str(recipe_path),
         )
     return entries
 
@@ -5688,9 +5855,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
                 preset_cell = (
-                    _md_code(preset_name)
-                    if preset_name is not None
-                    else f"{_md_code('default')} (baseline)"
+                    _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
                 catalog_rows.append(
                     [
@@ -6025,7 +6190,9 @@ def _collect_resolved_diff_entries(
                         or rec_doc.get("ppu", {}).get("framework") != "vllm"
                     ):
                         continue
-                    for item in iter_recipe_catalog_entries(rec_path, rec_doc):
+                    for item in iter_recipe_catalog_entries(
+                        rec_path, rec_doc, validate_long_context_presets=strict
+                    ):
                         resolved = item["resolved"]
                         gate_key = (
                             rec_rel,

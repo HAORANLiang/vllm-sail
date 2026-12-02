@@ -142,12 +142,6 @@ presets:
       - "{node_rank}"
       - --master-addr
       - "{master_addr}"
-  prefill_long:
-    hardware: zhenwu_m890
-    args: []
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, block size 128, Engram CPU offload, and DeepSeek

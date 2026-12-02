@@ -26,6 +26,47 @@ esac
 image_tag="${PPU_CI_RUNTIME_IMAGE_TAG:-}"
 image_digest="${PPU_CI_RUNTIME_IMAGE_DIGEST:-}"
 digest_out="${PPU_CI_RUNTIME_DIGEST_OUT:-}"
+pull_max_attempts="${PPU_CI_DOCKER_PULL_MAX_ATTEMPTS:-3}"
+pull_initial_backoff_s="${PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S:-5}"
+if [[ ! "${pull_max_attempts}" =~ ^[1-9][0-9]*$ ]] || (( pull_max_attempts > 10 )); then
+    echo "PPU_CI_DOCKER_PULL_MAX_ATTEMPTS must be an integer between 1 and 10" >&2
+    exit 2
+fi
+if [[ ! "${pull_initial_backoff_s}" =~ ^(0|[1-9][0-9]*)$ ]] || (( pull_initial_backoff_s > 60 )); then
+    echo "PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S must be an integer between 0 and 60" >&2
+    exit 2
+fi
+
+private_dir=""
+cleanup_pull_dir() {
+    if [[ -n "${private_dir}" && -d "${private_dir}" ]]; then
+        rm -rf -- "${private_dir}"
+    fi
+}
+trap cleanup_pull_dir EXIT
+
+pull_image_with_retry() {
+    local ref=$1
+    local log_file=$2
+    local failure_msg=$3
+    local attempt=1
+    local delay="${pull_initial_backoff_s}"
+    while true; do
+        if docker pull "${ref}" >"${log_file}" 2>&1; then
+            return 0
+        fi
+        if (( attempt >= pull_max_attempts )); then
+            echo "${failure_msg} after ${attempt} attempt(s)" >&2
+            return 1
+        fi
+        echo "Retrying PPU runtime image pull (attempt $((attempt + 1))/${pull_max_attempts}) after ${delay}s..." >&2
+        if (( delay > 0 )); then
+            sleep "${delay}"
+        fi
+        attempt=$((attempt + 1))
+        delay=$((delay * 2))
+    done
+}
 
 strip_image_repo() {
     local ref=$1
@@ -158,8 +199,7 @@ if [[ -z "${image_tag}" && -z "${image_digest}" ]]; then
         private_dir=$(mktemp -d "${HOME:?}/.vllm-sail-ppu-pull.XXXXXX")
         chmod 0700 "${private_dir}"
         pull_log="${private_dir}/pull.log"
-        if ! docker pull "${runtime_image}" >"${pull_log}" 2>&1; then
-            echo "Failed to pull the runner-configured PPU runtime image" >&2
+        if ! pull_image_with_retry "${runtime_image}" "${pull_log}" "Failed to pull the runner-configured PPU runtime image"; then
             exit 2
         fi
         image_id=$(docker image inspect "${runtime_image}" --format '{{.Id}}' 2>>"${pull_log}") || {
@@ -198,8 +238,7 @@ else
     private_dir=$(mktemp -d "${HOME:?}/.vllm-sail-ppu-pull.XXXXXX")
     chmod 0700 "${private_dir}"
     pull_log="${private_dir}/pull.log"
-    if ! docker pull "${pull_ref}" >"${pull_log}" 2>&1; then
-        echo "Failed to pull the requested PPU runtime image" >&2
+    if ! pull_image_with_retry "${pull_ref}" "${pull_log}" "Failed to pull the requested PPU runtime image"; then
         exit 2
     fi
     image_id=$(docker image inspect "${pull_ref}" --format '{{.Id}}' 2>>"${pull_log}") || {

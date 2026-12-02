@@ -111,15 +111,6 @@ presets:
       features:
         spec_decoding: true
     args: []
-  prefill_long:
-    hardware: zhenwu_m890
-    select:
-      features:
-        spec_decoding: false
-    args: []
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, FP8 KV cache, block size 256, FULL_DECODE_ONLY

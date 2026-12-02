@@ -43,10 +43,6 @@ hardware_overrides:
   zhenwu_m890:
     extra_args: []
     extra_env: {}
-presets:
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   Serving parameters follow the checked-in kimi-k2.6-mxfp4-tp8 catalog entry
   (TP8 on 8 Zhenwu M890 cards). The DG_USE_MOE_DYNAMIC_TILE and

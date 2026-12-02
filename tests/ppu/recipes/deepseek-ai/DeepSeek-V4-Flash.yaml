@@ -77,7 +77,7 @@ hardware_overrides:
     extra_args: []
     extra_env: {}
 presets:
-  prefill: &single_node_prefill
+  prefill:
     select:
       features:
         spec_decoding: false
@@ -117,12 +117,6 @@ presets:
   dp_ep_low_latency:
     <<: *single_node_decode
     hardware: zhenwu_m890
-  prefill_long:
-    <<: *single_node_prefill
-    hardware: zhenwu_m890
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   The M890 MXFP4 baseline and dp_ep_low_latency preset back the existing TP8
   and single-node DP8+EP policies. The prefill and decode slots expose the TP8

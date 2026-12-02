@@ -52,13 +52,6 @@ hardware_overrides:
   zhenwu_m890:
     extra_args: []
     extra_env: {}
-presets:
-  prefill_long:
-    hardware: zhenwu_m890
-    args: []
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
   FP8 baseline (TP8, 16K context window, and Step-5 tool-call/reasoning

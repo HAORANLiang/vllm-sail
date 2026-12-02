@@ -115,12 +115,6 @@ presets:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
-  prefill_long:
-    hardware: zhenwu_m890
-    args: []
-  eval_longctx:
-    hardware: zhenwu_m890
-    args: []
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
   FP8 baseline (TP8 + EP8 with DeepGEMM MegaMoE, FP8 KV cache, block size 128,

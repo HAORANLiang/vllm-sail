@@ -19,7 +19,9 @@ def test_runtime_wrapper_uses_preloaded_image_and_explicit_ppu_devices():
     resolver = (ROOT / "scripts/ci/ppu_runtime_image.sh").read_text()
     assert "Runner must configure PPU_CI_RUNTIME_IMAGE" in resolver
     assert 'docker image inspect "${runtime_image}"' in resolver
-    assert 'docker pull "${runtime_image}" >"${pull_log}" 2>&1' in resolver
+    assert 'pull_image_with_retry "${runtime_image}" "${pull_log}"' in resolver
+    assert 'pull_image_with_retry "${pull_ref}" "${pull_log}"' in resolver
+    assert 'docker pull "${ref}" >"${log_file}" 2>&1' in resolver
     assert "docker image ls" not in resolver
     assert "@sha256:" not in resolver
     assert "docker_release/llm" not in resolver
@@ -143,6 +145,9 @@ def test_runtime_wrapper_serializes_jobs_and_verifies_source_identity():
             "PPU_CI_RUNTIME_IMAGE_REPO": "registry.internal/other/vllm",
         },
         {"PPU_CI_RUNTIME_VERSION": "v0.34.0", "PPU_CI_RUNTIME_IMAGE_V034": ""},
+        {"PPU_CI_DOCKER_PULL_MAX_ATTEMPTS": "0"},
+        {"PPU_CI_DOCKER_PULL_MAX_ATTEMPTS": "11"},
+        {"PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S": "-1"},
     ],
 )
 def test_runtime_image_rejects_illegal_tag_digest_and_cross_repo(tmp_path, bad_env):
@@ -615,3 +620,144 @@ def test_recipe_sanity_wrapper_and_entrypoint_propagate_device_quota():
     )
     assert '--max-devices "${PPU_CI_DEVICE_COUNT}"' in entrypoint_text
     assert '--variant "${VARIANT}"' in entrypoint_text
+
+
+def test_runtime_image_retries_transient_pull_failures_with_exponential_backoff(
+    tmp_path,
+):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pull_count_file = tmp_path / "pull_count.txt"
+    sleep_log = tmp_path / "sleep.log"
+    expected_id = "sha256:" + "4" * 64
+    expected_digest = "sha256:" + "5" * 64
+
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "$1" == "pull" ]]; then
+    count=0
+    if [[ -f "{pull_count_file}" ]]; then
+        count=$(<"{pull_count_file}")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "{pull_count_file}"
+    if (( count < ${{SUCCEED_ON_ATTEMPT:-3}} )); then
+        echo "Error from registry.internal: TLS handshake timeout" >&2
+        exit 1
+    fi
+    echo "Digest: {expected_digest}"
+    exit 0
+fi
+if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+    if [[ "$*" == *"{{.Id}}"* ]]; then
+        count=0
+        if [[ -f "{pull_count_file}" ]]; then
+            count=$(<"{pull_count_file}")
+        fi
+        if (( count < ${{SUCCEED_ON_ATTEMPT:-3}} )); then
+            exit 1
+        fi
+        echo "{expected_id}"
+        exit 0
+    fi
+    if [[ "$*" == *"RepoDigests"* ]]; then
+        echo "registry.internal/team/vllm-nightly@{expected_digest}"
+        exit 0
+    fi
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+
+    sleep_stub = bin_dir / "sleep"
+    sleep_stub.write_text(
+        f'#!/usr/bin/env bash\necho "$1" >> "{sleep_log}"\n',
+        encoding="utf-8",
+    )
+    sleep_stub.chmod(0o755)
+
+    digest_out = tmp_path / "digest.txt"
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "PPU_CI_RUNTIME_IMAGE": "registry.internal/team/vllm-base:base",
+        "PPU_CI_RUNTIME_IMAGE_REPO": "registry.internal/team/vllm-nightly",
+        "PPU_CI_RUNTIME_IMAGE_ALLOWED_REPOS": "registry.internal/team/",
+        "PPU_CI_RUNTIME_DIGEST_OUT": str(digest_out),
+    }
+
+    # Case A: tag/digest override fails twice with transient error then succeeds on attempt 3.
+    proc_a = subprocess.run(
+        ["bash", str(ROOT / "scripts/ci/ppu_runtime_image.sh")],
+        env={
+            **base_env,
+            "SUCCEED_ON_ATTEMPT": "3",
+            "PPU_CI_DOCKER_PULL_MAX_ATTEMPTS": "3",
+            "PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S": "2",
+            "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-20261201",
+            "PPU_CI_RUNTIME_IMAGE_DIGEST": expected_digest,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert proc_a.stdout.strip() == expected_id
+    assert digest_out.read_text().strip() == f"@{expected_digest}"
+    assert sleep_log.read_text().splitlines() == ["2", "4"]
+    assert pull_count_file.read_text() == "3"
+    assert "Retrying PPU runtime image pull (attempt 2/3) after 2s..." in proc_a.stderr
+    assert "Retrying PPU runtime image pull (attempt 3/3) after 4s..." in proc_a.stderr
+    assert "registry.internal" not in proc_a.stdout + proc_a.stderr
+    assert list(tmp_path.glob(".vllm-sail-ppu-pull.*")) == []
+
+    # Case B: default runtime_image missing locally -> transient pull failure x1 -> succeeds on attempt 2.
+    pull_count_file.unlink()
+    sleep_log.unlink()
+    digest_out.unlink()
+    proc_b = subprocess.run(
+        ["bash", str(ROOT / "scripts/ci/ppu_runtime_image.sh")],
+        env={
+            **base_env,
+            "SUCCEED_ON_ATTEMPT": "2",
+            "PPU_CI_DOCKER_PULL_MAX_ATTEMPTS": "3",
+            "PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S": "2",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_b.returncode == 0, proc_b.stderr
+    assert proc_b.stdout.strip() == expected_id
+    assert sleep_log.read_text().splitlines() == ["2"]
+    assert pull_count_file.read_text() == "2"
+    assert "registry.internal" not in proc_b.stdout + proc_b.stderr
+    assert list(tmp_path.glob(".vllm-sail-ppu-pull.*")) == []
+
+    # Case C: persistent pull failure exhausts max_attempts and fails closed with exit code 2.
+    pull_count_file.unlink()
+    sleep_log.unlink()
+    proc_c = subprocess.run(
+        ["bash", str(ROOT / "scripts/ci/ppu_runtime_image.sh")],
+        env={
+            **base_env,
+            "SUCCEED_ON_ATTEMPT": "99",
+            "PPU_CI_DOCKER_PULL_MAX_ATTEMPTS": "3",
+            "PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S": "1",
+            "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-20261201",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_c.returncode == 2
+    assert proc_c.stdout == ""
+    assert pull_count_file.read_text() == "3"
+    assert sleep_log.read_text().splitlines() == ["1", "2"]
+    assert (
+        "Failed to pull the requested PPU runtime image after 3 attempt(s)"
+        in proc_c.stderr
+    )
+    assert "registry.internal" not in proc_c.stdout + proc_c.stderr
+    assert list(tmp_path.glob(".vllm-sail-ppu-pull.*")) == []
