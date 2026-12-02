@@ -210,7 +210,7 @@ def _output_scale_args(channelwise_o_proj: bool = False) -> dict:
     }
 
 
-def _call_fused(entry: str, **kwargs):
+def _call_fused(entry: str, *, metadata_context=None, **kwargs):
     """Call a fused entry point, naming the wheel requirement on a format error.
 
     A pre-PR#59 wheel hard-checks ``num_per_channels == 32`` and reports only
@@ -218,7 +218,21 @@ def _call_fused(entry: str, **kwargs):
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
     try:
-        return getattr(_fused_api(), entry)(**kwargs)
+        api = _fused_api()
+        if (
+            entry == "decode"
+            and metadata_context is not None
+            and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE
+        ):
+            from .fused_decode_metadata import decode_with_cached_metadata
+
+            if getattr(api, "DECODE_METADATA_ABI", None) != 1:
+                logger.warning_once(
+                    "Fused attention metadata reuse requires FlashMLA metadata "
+                    "ABI 1; using uncached decode with the installed wheel."
+                )
+            return decode_with_cached_metadata(api, *metadata_context, **kwargs)
+        return getattr(api, entry)(**kwargs)
     except RuntimeError as exc:
         per_token = kwargs.get("num_per_channels") == _PER_TOKEN_SCALE_GROUP
         if per_token and "num_per_channels" in str(exc):
@@ -771,6 +785,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         (extra) cache is 528B by default and 288B NVFP4 when
         ``VLLM_SAIL_PPU_KV_NVFP4`` is opted in.
         """
+        from vllm.forward_context import get_forward_context
+
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
@@ -809,6 +825,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
         out_fp8, out_sf, _lse = _call_fused(
             "decode",
+            metadata_context=(
+                get_forward_context(),
+                id(self),
+                self._decode_metadata_source_key(flashmla_metadata, swa_metadata),
+            ),
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
             token_positions=positions_int32,
@@ -833,6 +854,23 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # may differ per alignment, copy_ handles that element-wise).
         out.data.copy_(out_fp8)
         out.scale.copy_(out_sf)
+
+    def _decode_metadata_source_key(self, flashmla_metadata, swa_metadata):
+        """Identify the inputs that produce this layer's compressed lengths."""
+        if self.compress_ratio == 0:
+            return None
+        from .fused_decode_metadata import tensor_key
+
+        return (
+            self.index_source_layer_id,
+            self.kv_source_layer_id,
+            tensor_key(self.topk_indices_buffer),
+            tensor_key(swa_metadata.token_to_req_indices),
+            tensor_key(swa_metadata.is_valid_token),
+            tensor_key(flashmla_metadata.block_table),
+            flashmla_metadata.block_size // self.compress_ratio,
+            swa_metadata.num_decodes,
+        )
 
     def _forward_prefill_mega(
         self,

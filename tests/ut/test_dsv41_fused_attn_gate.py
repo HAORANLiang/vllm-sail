@@ -1094,6 +1094,31 @@ def test_call_fused_reraises_unrelated_errors_unchanged(gate) -> None:
         gate.module._call_fused("decode")
 
 
+@pytest.mark.parametrize(
+    "entry,enabled", [("decode", True), ("decode", False), ("prefill", True)]
+)
+def test_metadata_switch_routes_only_fused_decode(gate, entry, enabled):
+    from vllm_sail.models.deepseek_v41 import fused_decode_metadata
+
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", str(int(enabled)))
+    gate.monkeypatch.setattr(
+        gate.module, "__package__", "vllm_sail.models.deepseek_v41"
+    )
+    calls = []
+    api = SimpleNamespace(DECODE_METADATA_ABI=1)
+    setattr(api, entry, lambda **kw: calls.append(("original", kw)))
+    gate.monkeypatch.setattr(gate.module, "_API", api)
+    gate.monkeypatch.setattr(
+        fused_decode_metadata,
+        "decode_with_cached_metadata",
+        lambda *args, **kw: calls.append(("cached", kw)),
+    )
+    gate.module._call_fused(entry, metadata_context=(object(), 1, None), q="q")
+    assert calls == [
+        ("cached" if entry == "decode" and enabled else "original", {"q": "q"})
+    ]
+
+
 # ---------------------------------------------------------------------------
 # per-channel wo_a scales: shape-aware load permutation + per-channel dequant
 # ---------------------------------------------------------------------------

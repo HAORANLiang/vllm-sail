@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
+    VLLM_SAIL_FUSED_ATTN_METADATA_CACHE: bool = True
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     VLLM_PPU_PPU_KV_MXFP8: bool = False
     VLLM_PPU_PPU_KV_NVFP4: bool = False
     VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
+    VLLM_PPU_FUSED_ATTN_METADATA_CACHE: bool = True
 
 _TRUTHY = ("true", "1", "yes", "on")
 
@@ -444,6 +446,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # wheel; older wheels reject num_per_channels=4096.
     "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE": _bool(
         "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", False
+    ),
+    # Forward-local schedule reuse with FlashMLA metadata ABI 1. Older wheels
+    # keep their uncached decode path. Disable for controlled A/B measurements.
+    "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE": _bool(
+        "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", True
     ),
     # -- Distributed MoE ---------------------------------------------------
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends
