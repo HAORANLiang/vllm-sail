@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_FUSED_ATTN_METADATA_CACHE: bool = True
+    VLLM_SAIL_FUSED_ATTN_FP4_DIRECT: bool = False
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     VLLM_PPU_PPU_KV_NVFP4: bool = False
     VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_PPU_FUSED_ATTN_METADATA_CACHE: bool = True
+    VLLM_PPU_FUSED_ATTN_FP4_DIRECT: bool = False
 
 _TRUTHY = ("true", "1", "yes", "on")
 
@@ -451,6 +453,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep their uncached decode path. Disable for controlled A/B measurements.
     "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE": _bool(
         "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", True
+    ),
+    # Require the metadata-free H64 FP4 path for its supported query geometry.
+    # SWA-only layers and small batches retain the existing split-KV dispatch.
+    "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT": _bool(
+        "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", False
     ),
     # -- Distributed MoE ---------------------------------------------------
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends

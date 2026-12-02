@@ -7,7 +7,9 @@ import pytest
 
 from vllm_sail import envs
 from vllm_sail.models.deepseek_v41.fused_decode_metadata import (
+    decode_fp4_direct,
     decode_with_cached_metadata,
+    fp4_direct_requested,
     tensor_key,
 )
 
@@ -50,6 +52,67 @@ class API:
             metadata = None
         outputs = ("fp8", "scale", "lse")
         return (outputs, metadata) if kwargs.get("return_metadata") else outputs
+
+
+def fp4_kwargs(**changes):
+    kwargs = dict(
+        q=Tensor((128, 64, 512)),
+        k_cache=Tensor((64, 32, 1, 528)),
+        extra_k_cache=Tensor((128, 16, 1, 288)),
+        indices_in_kvcache=Tensor((128, 128)),
+        extra_indices_in_kvcache=Tensor((128, 512)),
+        enable_q_norm=False,
+        num_per_channels=4096,
+        topk_length=Tensor((128,)),
+        extra_topk_length=Tensor((128,)),
+    )
+    kwargs.update(changes)
+    return kwargs
+
+
+@pytest.mark.parametrize(
+    "rows,heads,expected",
+    [
+        (38, 64, False),
+        (39, 64, True),
+        (65535, 64, True),
+        (65536, 64, False),
+        (128, 8, False),
+    ],
+)
+def test_fp4_direct_geometry_retains_fallback(rows, heads, expected):
+    assert fp4_direct_requested(fp4_kwargs(q=Tensor((rows, heads, 512)))) is expected
+    assert not fp4_direct_requested(fp4_kwargs(extra_k_cache=None))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"extra_k_cache": Tensor((16, 128, 1, 528))},
+        {"k_cache": Tensor((16, 128, 1, 584))},
+        {"num_per_channels": 32},
+    ],
+)
+def test_fp4_profile_rejects_wrong_format(changes):
+    with pytest.raises(ValueError, match="FP4 direct"):
+        fp4_direct_requested(fp4_kwargs(**changes))
+
+
+def test_fp4_direct_preserves_lengths_without_accessing_schedule_context():
+    api = API()
+    api.direct = True
+    api.metadata_context = lambda q: pytest.fail(
+        "direct must not fetch metadata context"
+    )
+    kwargs = fp4_kwargs()
+    assert decode_fp4_direct(api, **kwargs) == ("fp8", "scale", "lse")
+    assert api.seen[0] == dict(kwargs, return_metadata=True)
+    api.direct = False
+    with pytest.raises(RuntimeError, match="selected split-KV"):
+        decode_fp4_direct(api, **kwargs)
+    api.DECODE_METADATA_ABI = 0
+    with pytest.raises(RuntimeError, match="ABI 1"):
+        decode_fp4_direct(api, **kwargs)
 
 
 def call(api, context, layer, source=None, **changes):

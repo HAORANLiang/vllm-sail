@@ -58,6 +58,8 @@ _SWITCH_NAMES = (
     "VLLM_PPU_PPU_KV_NVFP4",
     "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
     "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
+    "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT",
+    "VLLM_PPU_FUSED_ATTN_FP4_DIRECT",
 )
 
 
@@ -1117,6 +1119,24 @@ def test_metadata_switch_routes_only_fused_decode(gate, entry, enabled):
     assert calls == [
         ("cached" if entry == "decode" and enabled else "original", {"q": "q"})
     ]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_fp4_direct_bypasses_schedule_cache_only_when_enabled(gate, enabled):
+    from tests.ut.test_fused_decode_metadata import API, fp4_kwargs
+
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", str(int(enabled)))
+    gate.monkeypatch.setattr(
+        gate.module, "__package__", "vllm_sail.models.deepseek_v41"
+    )
+    api = API()
+    api.direct = True
+    api.metadata_context = lambda q: pytest.fail(
+        "direct must not fetch metadata context"
+    )
+    gate.monkeypatch.setattr(gate.module, "_API", api)
+    gate.module._call_fused("decode", **fp4_kwargs())
+    assert bool(api.seen[0].get("return_metadata")) is enabled
 
 
 # ---------------------------------------------------------------------------

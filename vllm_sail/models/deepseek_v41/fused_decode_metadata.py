@@ -9,6 +9,45 @@ layer is part of the key because later indexers overwrite that buffer.
 from __future__ import annotations
 
 
+def fp4_direct_requested(kwargs):
+    """Validate the FP4 profile and identify its H64 complete-query geometry.
+
+    Only shape metadata is read here. Native dispatch checks the device, page
+    layout and address ranges; decode_fp4_direct verifies its actual selection.
+    Keep dynamic lengths intact, including zero-length and padded rows.
+    """
+    extra = kwargs.get("extra_k_cache")
+    if extra is None:
+        return False
+    if extra.shape[-1] != 288 or kwargs["k_cache"].shape[-1] != 528:
+        raise ValueError(
+            "FP4 direct requires 528B SWA and 288B compressed KV; check --kv-cache-dtype"
+        )
+    if kwargs["num_per_channels"] != 4096:
+        raise ValueError("FP4 direct profile requires per-token output scales")
+    q = kwargs["q"]
+    return (
+        not kwargs["enable_q_norm"]
+        and q.shape[1] == 64
+        and 39 <= q.shape[0] <= 65535
+        and kwargs["indices_in_kvcache"].shape[-1] == 128
+        and kwargs["extra_indices_in_kvcache"].shape[-1] == 512
+    )
+
+
+def decode_fp4_direct(api, **kwargs):
+    """Use the native FP4 direct path without building a Python schedule cache."""
+    if getattr(api, "DECODE_METADATA_ABI", None) != 1:
+        raise RuntimeError("FP4 direct verification requires FlashMLA metadata ABI 1")
+    outputs, metadata = api.decode(**kwargs, return_metadata=True)
+    if metadata is not None:
+        raise RuntimeError(
+            "FP4 direct profile selected split-KV: check M890 device/SM count, "
+            "power-of-two pages, cache strides, alignment and address ranges"
+        )
+    return outputs
+
+
 def tensor_key(tensor):
     """Describe a live tensor view without reading device data or synchronizing."""
     if tensor is None:

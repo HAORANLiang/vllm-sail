@@ -219,6 +219,11 @@ def _call_fused(entry: str, *, metadata_context=None, **kwargs):
     """
     try:
         api = _fused_api()
+        if entry == "decode" and ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT:
+            from .fused_decode_metadata import decode_fp4_direct, fp4_direct_requested
+
+            if fp4_direct_requested(kwargs):
+                return decode_fp4_direct(api, **kwargs)
         if (
             entry == "decode"
             and metadata_context is not None
@@ -496,15 +501,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
         if ppu_envs.VLLM_SAIL_PPU_KV_NVFP4:
-            logger.warning_once(
+            logger.info_once(
                 "[vllm_sail] NVFP4 compressed KV opted in (288B instead of "
-                "528B): the record is lossy and its PPU write/gather Triton "
-                "kernels are not device-verified yet. The mixed widths also "
-                "raise the SWA packed block-stride alignment to "
-                "lcm(528,288)=3168, which can make the H64 packed decode fast "
-                "path ineligible (it requires stride_kv_s_kv == "
-                "page_block_size*528). Re-measure accuracy and decode latency "
-                "against the 528B arm."
+                "528B); SWA stays 528B. Mixed-width page padding is supported "
+                "by the H64 generic direct kernel. FP4 KV changes numerical "
+                "precision: validate model accuracy for the serving workload."
             )
         if _per_token_scale():
             logger.warning_once(
