@@ -637,16 +637,22 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
     )
     assert "allow_registry_credentials=true\n" in exact_out.read_text()
 
-    case_mismatch = checked_in_ref[:-1] + checked_in_ref[-1].swapcase()
-    assert case_mismatch != checked_in_ref
+    case_test_repo = "registry.example/team/vllm"
+    case_test_config = tmp_path / "case_sensitive_image.json"
+    case_test_config.write_text(
+        json.dumps({"schema": 1, "runtime_image": f"{case_test_repo}:release"}),
+        encoding="utf-8",
+    )
     mismatch_out = tmp_path / "github_output_case_mismatch"
     assert (
         ppu_ci_images.main(
             [
+                "--config",
+                str(case_test_config),
                 "--github-output",
                 str(mismatch_out),
                 "--build-image-override",
-                case_mismatch,
+                f"{case_test_repo}:Release",
             ]
         )
         == 0
