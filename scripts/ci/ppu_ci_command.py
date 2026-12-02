@@ -20,19 +20,17 @@ WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/ut.yaml "
-    ".github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
-    ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
-    ".github/workflows/_ppu-upstream-reuse.yaml "
-    "scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
-    "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py "
-    "scripts/ci/ppu_native_fingerprint_compat.json "
+    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml "
+    ".github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml "
+    ".github/workflows/_ppu-recipe-fast-sanity.yaml "
+    ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py "
+    "scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json "
+    "scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py "
-    "scripts/ci/ppu_recipe_runner.py "
-    "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh "
-    "scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py "
-    "scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
-    "requirements/dev.txt requirements/ppu.txt setup.py "
+    "scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_runtime_container.sh "
+    "scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
+    "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py "
+    "scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py "
     "tests/conftest.py tests/__init__.py pyproject.toml "
     "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py "
     "tests/upstream_reuse/REUSE_MANIFEST.toml "
@@ -334,8 +332,9 @@ class Controller:
             if source_matches and self.trees_match(
                 run["head_sha"],
                 self.env["GITHUB_SHA"],
-                lambda path: path in CI_REUSE_FILES
-                or path.startswith(CI_REUSE_PREFIXES),
+                lambda path: (
+                    path in CI_REUSE_FILES or path.startswith(CI_REUSE_PREFIXES)
+                ),
             ):
                 return "full", str(run["id"]), source
         return "none", "", ""
@@ -443,8 +442,8 @@ class Controller:
         return self.run(pr, login, cid, action.endswith("--allow-stale"))
 
     def run(self, pr, login, cid, allow_stale):
-        sha = pr["head"]["sha"]
-        runs = self.find_runs(pr, sha)
+        sha, all_runs = pr["head"]["sha"], self.find_runs(pr)
+        runs = [r for r in all_runs if TITLE.fullmatch(r["display_title"])[2] == sha]
         active = next((r for r in runs if r["status"] != "completed"), None)
         if active:
             return f"PPU CI already running: {active['html_url']}"
@@ -464,27 +463,58 @@ class Controller:
                 f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
                 "jobs or push a new commit; write permission is required to dispatch again."
             )
-        dispatch_inputs = {
-            "pr_number": str(pr["number"]),
-            "head_sha": sha,
-            "requester": login,
-            "comment_id": str(cid),
-        }
+        keys = ("pr_number", "head_sha", "requester", "comment_id")
+        inp = dict(zip(keys, map(str, (pr["number"], sha, login, cid)), strict=True))
         self.launch(
             sha,
             f"Queued by @{login}",
             f"/actions/workflows/{WORKFLOW}/dispatches",
-            {"ref": self.default_branch, "inputs": dispatch_inputs},
+            {"ref": self.default_branch, "inputs": inp},
         )
+        done, need_cancel, need_st = set(), {}, set()
+        sup_msg = f"Cancelled (superseded by {sha[:12]})"
+
+        def supersede(items):
+            for old in items:
+                rid, old_sha = old["id"], TITLE.fullmatch(old["display_title"])[2]
+                if old_sha == sha or rid in done:
+                    continue
+                if old["status"] == "completed":
+                    done.add(rid)
+                    need_cancel.pop(rid, None)
+                else:
+                    need_cancel[rid] = old_sha
+            for rid, old_sha in list(need_cancel.items()):
+                try:
+                    self.api("POST", f"/actions/runs/{rid}/cancel")
+                    need_st.add(old_sha)
+                except Exception as exc:
+                    if getattr(exc, "code", None) != 409:
+                        continue
+                done.add(rid)
+                need_cancel.pop(rid)
+            for s in list(need_st):
+                if best_effort(lambda x=s: (self.status(x, "error", sup_msg), True)[1]):
+                    need_st.discard(s)
+            return bool(need_cancel or need_st)
+
+        pending_sup = supersede(all_runs)
         warning = f"Warning: running {behind} commits behind base. " if behind else ""
-        deadline = time.monotonic() + 30
+        queued_url, deadline = None, time.monotonic() + 30
         for _ in range(10):
             if time.monotonic() + 3 > deadline:
                 break
             self.sleep(3)
-            for run in best_effort(lambda: self.find_runs(pr, sha)) or []:
-                if TITLE.fullmatch(run["display_title"])[4] == str(cid):
-                    return warning + f"PPU CI queued for {sha[:12]}: {run['html_url']}"
+            polled = best_effort(lambda: self.find_runs(pr)) or []
+            pending_sup = supersede(polled)
+            for run in polled:
+                m = TITLE.fullmatch(run["display_title"])
+                if (m[2], m[4]) == (sha, str(cid)):
+                    queued_url = run["html_url"]
+            if queued_url and not pending_sup:
+                break
+        if queued_url:
+            return warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
         return warning + (
             f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
         )
@@ -542,13 +572,10 @@ class Controller:
             or pr.get("draft")
         ):
             return
-        login = pr["user"]["login"]
-        tag = "<!-- ppu-ci-authorized -->"
-        if (
-            login.lower() in self.trusted
-            or self.can_write(login)
-            or self.find_comment(pr["number"], tag)
-        ):
+        login, tag = pr["user"]["login"], "<!-- ppu-ci-authorized -->"
+        if login.lower() in self.trusted or self.can_write(login):
+            return
+        if self.find_comment(pr["number"], tag):
             return
         body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. Bare CPU UT and the remaining runtime/source UT run with `/ci run`."
         self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})
@@ -572,48 +599,36 @@ class Controller:
 
     def validate(self):
         inputs = self.inputs()
-        pr = self.api("GET", f"/pulls/{inputs['pr_number']}")
-        if pr["head"]["sha"] != inputs["head_sha"]:
+        h, pr = inputs["head_sha"], self.api("GET", f"/pulls/{inputs['pr_number']}")
+        if pr["head"]["sha"] != h:
             raise Rejected("PR head changed; use /ci run again.")
         self.authorize(pr, inputs["requester"])
-        self.status(
-            inputs["head_sha"],
-            "pending",
-            f"Running (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})",
-        )
-        skip = best_effort(lambda: self.skips_ppu(pr, inputs["head_sha"])) is True
-        mode, build, source = ("skip", "", "")
-        if not skip:
-            mode, build, source = best_effort(
-                lambda: self.reusable_wheels(inputs["head_sha"])
-            ) or ("none", "", "")
+        attempt = self.env.get("GITHUB_RUN_ATTEMPT", "1")
+        self.status(h, "pending", f"Running (attempt {attempt})")
+        skip = best_effort(lambda: self.skips_ppu(pr, h)) is True
+        reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
+        mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""
-        with open(self.env["GITHUB_OUTPUT"], "a") as output:
-            output.write(
-                f"pr_head_ref={pr['head']['ref']}\n"
-                f"skip_ppu={'true' if skip else 'false'}\n"
-                f"existing_build_run_id={existing}\n"
-                f"wheel_source_sha={source}\n"
+        with open(self.env["GITHUB_OUTPUT"], "a") as out:
+            out.write(
+                f"pr_head_ref={pr['head']['ref']}\nskip_ppu={str(skip).lower()}\n"
+                f"existing_build_run_id={existing}\nwheel_source_sha={source}\n"
             )
 
     def report(self):
-        inputs = self.inputs()
-        needs = json.loads(self.env["NEEDS"])
+        inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
         results = {
-            stage: needs.get(stage, {}).get("result")
-            for stage in ("validate", "cpu", "ppu")
+            s: needs.get(s, {}).get("result") for s in ("validate", "cpu", "ppu")
         }
         skipped = needs.get("validate", {}).get("outputs", {}).get("skip_ppu") == "true"
         state, description = "success", "Passed"
-        if skipped and all(result == "success" for result in results.values()):
+        if skipped and all(r == "success" for r in results.values()):
             description = "Passed (PPU skipped: no PPU-impacting changes)"
         if "cancelled" in results.values():
             state, description = "error", "Cancelled"
-        elif any(result != "success" for result in results.values()):
-            stage = next(
-                stage for stage, result in results.items() if result != "success"
-            )
+        elif any(r != "success" for r in results.values()):
+            stage = next(s for s, r in results.items() if r != "success")
             state, description = "failure", f"{stage} failed"
         description += f" (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})"
         self.status(inputs["head_sha"], state, description)
@@ -623,11 +638,8 @@ class Controller:
             previous = self.find_comment(number, marker(cid))
             text = f"PPU CI: {description}: {self.execution_url}"
             if previous:
-                self.api(
-                    "PATCH",
-                    f"/issues/comments/{previous['id']}",
-                    {"body": f"{marker(cid)}\n{text}"},
-                )
+                body = {"body": f"{marker(cid)}\n{text}"}
+                self.api("PATCH", f"/issues/comments/{previous['id']}", body)
             else:
                 self.reply(number, cid, text)
 

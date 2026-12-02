@@ -1101,7 +1101,8 @@ def test_weekly_perf_builds_current_commit_and_never_resolves_old_runs() -> None
     workflow = _workflow(PERF_REGRESSION_WORKFLOW)
     assert set(workflow[True]) == {"workflow_dispatch", "schedule"}
     assert workflow[True]["schedule"] == [{"cron": "0 20 * * 1"}]
-    assert "build_run_id" not in workflow[True]["workflow_dispatch"]["inputs"]
+    dispatch_inputs = (workflow[True]["workflow_dispatch"] or {}).get("inputs") or {}
+    assert "build_run_id" not in dispatch_inputs
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
     assert workflow["cache-mode"] == "none"
     assert set(workflow["jobs"]) == {"build", "perf"}
@@ -1112,32 +1113,21 @@ def test_weekly_perf_builds_current_commit_and_never_resolves_old_runs() -> None
 
     perf = workflow["jobs"]["perf"]
     assert perf["needs"] == "build"
-    assert {entry["chip"] for entry in perf["strategy"]["matrix"]["include"]} == {
-        "810e",
-        "890p",
+    assert perf["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
+    assert perf["permissions"] == {"contents": "read", "actions": "read"}
+    assert perf["with"] == {
+        "pr_mode": False,
+        "pr_head_sha": "${{ github.sha }}",
+        "build_run_id": "${{ github.run_id }}",
+        "wheel_source_sha": "${{ github.sha }}",
     }
-    download = next(
-        step
-        for step in perf["steps"]
-        if step.get("uses") == "actions/download-artifact@v4"
-    )
-    assert download["with"]["name"] == "ppu-wheels-${{ github.run_id }}"
-    assert download["with"]["run-id"] == "${{ github.run_id }}"
-    verify = next(
-        step
-        for step in perf["steps"]
-        if step.get("name") == "Verify wheel manifest against current sources"
-    )
-    assert verify["env"]["EXPECTED_SAIL_COMMIT"] == "${{ github.sha }}"
-    assert ".github/vllm-main-verified.commit" in verify["run"]
-    assert "--vllm-commit" in verify["run"]
-    assert "--sail-commit" in verify["run"]
 
     text = PERF_REGRESSION_WORKFLOW.read_text()
     assert "ppu-build-and-test.yaml/runs" not in text
     assert "api.github.com" not in text
     assert "latest successful" not in text
-    assert "EXPECTED_SAIL_COMMIT=${{ github.sha }}" in text
+    assert "k8s-runner-group-cpu-thead" not in text
+    assert "ppu-scheduler-action" not in text
 
 
 def test_kernel_perf_workflow_is_call_only_and_uses_docker_runner() -> None:

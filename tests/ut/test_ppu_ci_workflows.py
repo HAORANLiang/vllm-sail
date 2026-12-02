@@ -3865,18 +3865,174 @@ def test_perf_regression_is_weekly_and_has_no_update_baseline():
     config = workflow("perf-regression.yaml")
     assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
     assert "workflow_dispatch" in config[True]
-    dispatch_inputs = config[True]["workflow_dispatch"]["inputs"]
+    dispatch_inputs = (config[True]["workflow_dispatch"] or {}).get("inputs") or {}
     assert "update_baseline" not in dispatch_inputs
-    # The extra_env should not contain UPDATE_BASELINE
+    assert config["concurrency"] == {
+        "group": "perf-regression-${{ github.ref }}",
+        "cancel-in-progress": True,
+    }
     perf_text = (WORKFLOWS / "perf-regression.yaml").read_text()
     assert "UPDATE_BASELINE" not in perf_text
     assert "update-baseline" not in perf_text.lower().replace("update_baseline", "")
+    for legacy_token in (
+        "k8s-runner-group-cpu-thead",
+        "ppu-scheduler-action",
+    ):
+        assert legacy_token not in perf_text, legacy_token
+    assert set(config["jobs"]["perf"]) == {
+        "name",
+        "needs",
+        "uses",
+        "permissions",
+        "with",
+    }
 
 
 def test_perf_regression_script_has_no_update_baseline():
     text = (ROOT / "scripts" / "ci" / "perf_regression.sh").read_text()
     assert "UPDATE_BASELINE" not in text
     assert "--update-baseline" not in text
+
+
+def test_kernel_perf_workflow_reclaims_owned_containers_on_cancel_or_timeout(tmp_path):
+    kp = workflow("_ppu-kernel-perf.yaml")["jobs"]["kernel-perf"]
+    runtime_step = next(s for s in kp["steps"] if s.get("id") == "runtime")
+    reclaim_step = next(s for s in kp["steps"] if s.get("id") == "reclaim")
+    assert reclaim_step["if"] == "always() && steps.runtime.outcome == 'success'"
+    upload_idx = next(
+        i
+        for i, s in enumerate(kp["steps"])
+        if s.get("uses", "").startswith("actions/upload-artifact")
+    )
+    assert kp["steps"].index(reclaim_step) < upload_idx
+
+    ws = tmp_path / "ws"
+    runner_temp = tmp_path / "runner_temp"
+    bin_dir = tmp_path / "bin"
+    for d in (ws, runner_temp, bin_dir):
+        d.mkdir()
+    gha_out = tmp_path / "gha_out"
+    gha_env = tmp_path / "gha_env"
+    gha_out.write_text("", encoding="utf-8")
+    gha_env.write_text("", encoding="utf-8")
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_OUTPUT": str(gha_out),
+        "GITHUB_ENV": str(gha_env),
+        "GITHUB_RUN_ID": "555",
+        "GITHUB_RUN_ATTEMPT": "2",
+    }
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", runtime_step["run"]],
+        env=base_env,
+        check=True,
+    )
+    outputs = dict(
+        line.split("=", 1)
+        for line in gha_out.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    env_exports = dict(
+        line.split("=", 1)
+        for line in gha_env.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert env_exports["PPU_CI_OWNED_CONTAINERS_FILE"] == outputs["owned_containers"]
+
+    # Simulate container created before step was killed without running subshell EXIT trap,
+    # alongside a sibling job container in the same ppu-debug run (555, attempt 2, mode=pin-ut)
+    # and a foreign run container (999, attempt 1).
+    owned_cid = "deadbeef1234" * 5 + "abcd"
+    sibling_cid = "112233445566" * 5 + "7788"
+    foreign_cid = "cafebabe5678" * 5 + "ef01"
+    Path(outputs["owned_containers"]).write_text(
+        f"vllm-sail-555-2-kernel-perf\n{owned_cid}\nvllm-sail-555-2-pin-ut\n{sibling_cid}\nvllm-sail-999-1-kernel-perf\n",
+        encoding="utf-8",
+    )
+    (Path(outputs["artifacts"]) / "container-id.txt").write_text(
+        f"{owned_cid}\n", encoding="utf-8"
+    )
+    docker_log = tmp_path / "docker.log"
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{docker_log}"
+case "$1" in
+  ps)
+    if [[ "$*" == *"io.vllm-sail.run-id=555"* && "$*" == *"io.vllm-sail.mode=kernel-perf"* ]]; then
+      echo "{owned_cid}"
+    elif [[ "$*" == *"io.vllm-sail.run-id=555"* ]]; then
+      printf '%s\\n%s\\n' "{owned_cid}" "{sibling_cid}"
+    elif [[ "$*" == *"name=^/vllm-sail-555-2-kernel-perf$"* ]]; then
+      echo "vllm-sail-555-2-kernel-perf"
+    elif [[ "$*" == *"name=^/vllm-sail-555-2-"* ]]; then
+      printf '%s\\n%s\\n' "vllm-sail-555-2-kernel-perf" "vllm-sail-555-2-pin-ut"
+    fi
+    exit 0
+    ;;
+  stop)
+    exit 0
+    ;;
+  rm)
+    if [[ "${{FAIL_RM:-0}}" == "1" ]]; then
+      echo "Error: cannot remove" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  inspect)
+    target="${{@: -1}}"
+    if [[ "$target" == "{foreign_cid}" ]]; then
+      echo "999:1:kernel-perf:/vllm-sail-999-1-kernel-perf"
+      exit 0
+    fi
+    if [[ "$target" == "{sibling_cid}" ]]; then
+      echo "555:2:pin-ut:/vllm-sail-555-2-pin-ut"
+      exit 0
+    fi
+    echo "555:2:kernel-perf:/vllm-sail-555-2-kernel-perf"
+    exit 0
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    reclaim_env = {
+        **base_env,
+        "ARTIFACT_DIR": outputs["artifacts"],
+        "OWNED_CONTAINERS_FILE": outputs["owned_containers"],
+    }
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", reclaim_step["run"]],
+        env=reclaim_env,
+        check=True,
+    )
+    calls = docker_log.read_text(encoding="utf-8")
+    assert f"stop --time=2 {owned_cid}" in calls
+    assert f"rm --force {owned_cid}" in calls
+    assert "rm --force vllm-sail-555-2-kernel-perf" in calls
+    assert "555-2-pin-ut" not in calls
+    assert f"stop --time=2 {sibling_cid}" not in calls
+    assert f"rm --force {sibling_cid}" not in calls
+    assert "999-1" not in calls
+    assert not Path(outputs["owned_containers"]).exists()
+
+    # If an owned container still exists after rm fails, reclaim must fail closed.
+    Path(outputs["owned_containers"]).write_text(f"{owned_cid}\n", encoding="utf-8")
+    failed = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", reclaim_step["run"]],
+        env={**reclaim_env, "FAIL_RM": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 1
 
 
 def test_perf_regression_avoids_source_shadowing():

@@ -1,6 +1,7 @@
 name: PPU kernel performance
 
-# Called by kernel-perf-label.yaml (label trigger) and ppu-debug.yaml (manual).
+# Called by kernel-perf-label.yaml (label trigger), perf-regression.yaml
+# (weekly/manual), and ppu-debug.yaml (manual).
 
 on:
   workflow_call:
@@ -42,16 +43,21 @@ jobs:
           config="$(mktemp "${RUNNER_TEMP}/git-config.XXXXXX")"
           wheels="$(mktemp -d "${RUNNER_TEMP}/ppu-kernel-perf-wheels.XXXXXX")"
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-kernel-perf-artifacts.XXXXXX")"
+          owned_containers="$(mktemp "${RUNNER_TEMP}/ppu-kernel-perf-containers.XXXXXX")"
           source_rel=".ppu-kernel-perf-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
           {
             printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
             printf 'wheels=%s\n' "$wheels"
             printf 'artifacts=%s\n' "$artifacts"
+            printf 'owned_containers=%s\n' "$owned_containers"
             printf 'source_rel=%s\n' "$source_rel"
             printf 'source=%s\n' "$source"
           } >> "$GITHUB_OUTPUT"
-          printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
+          {
+            printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
+            printf 'PPU_CI_OWNED_CONTAINERS_FILE=%s\n' "$owned_containers"
+          } >> "$GITHUB_ENV"
 
       - name: Require disabled cache access
         uses: actions/github-script@v7
@@ -156,6 +162,107 @@ jobs:
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
           SUITE: kernel
         run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" kernel-perf
+
+      - name: Reclaim owned PPU runtime containers
+        id: reclaim
+        if: always() && steps.runtime.outcome == 'success'
+        shell: bash
+        env:
+          ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+          OWNED_CONTAINERS_FILE: ${{ steps.runtime.outputs.owned_containers }}
+        run: |
+          run_id="${GITHUB_RUN_ID:-}"
+          run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+          own_name=""
+          if [[ "${run_id}" =~ ^[A-Za-z0-9_.-]+$ && "${run_attempt}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            own_name="vllm-sail-${run_id}-${run_attempt}-kernel-perf"
+          fi
+
+          targets=()
+          add_target() {
+            local candidate="${1:-}"
+            local existing
+            [[ -n "${candidate}" ]] || return 0
+            for existing in "${targets[@]+"${targets[@]}"}"; do
+              if [[ "${existing}" == "${candidate}" ]]; then
+                return 0
+              fi
+            done
+            targets+=("${candidate}")
+          }
+
+          add_verified_cid() {
+            local tok="${1:-}" inspect_out=""
+            [[ "${tok}" =~ ^[0-9a-f]{12,64}$ && -n "${own_name}" ]] || return 0
+            inspect_out="$(docker inspect --format '{{index .Config.Labels "io.vllm-sail.run-id"}}:{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{index .Config.Labels "io.vllm-sail.mode"}}:{{.Name}}' "${tok}" 2>/dev/null || true)"
+            if [[ "${inspect_out}" == "${run_id}:${run_attempt}:kernel-perf:"* || "${inspect_out}" == *":/${own_name}" ]]; then
+              add_target "${tok}"
+            fi
+          }
+
+          if [[ -n "${OWNED_CONTAINERS_FILE:-}" && ! -L "${OWNED_CONTAINERS_FILE}" && -f "${OWNED_CONTAINERS_FILE}" ]]; then
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+              tok="$(printf '%s' "${line}" | tr -d '[:space:]')"
+              [[ -n "${tok}" ]] || continue
+              if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ ]]; then
+                add_verified_cid "${tok}"
+              elif [[ -n "${own_name}" && "${tok}" == "${own_name}" ]]; then
+                add_target "${tok}"
+              fi
+            done < "${OWNED_CONTAINERS_FILE}"
+          fi
+
+          cid_file="${ARTIFACT_DIR:-}/container-id.txt"
+          if [[ -n "${ARTIFACT_DIR:-}" && ! -L "${cid_file}" && -f "${cid_file}" ]]; then
+            add_verified_cid "$(tr -d '[:space:]' < "${cid_file}" 2>/dev/null || true)"
+          fi
+
+          if [[ -n "${own_name}" ]]; then
+            add_target "${own_name}"
+            if ps_by_label="$(docker ps -aq --filter "label=io.vllm-sail.run-id=${run_id}" --filter "label=io.vllm-sail.run-attempt=${run_attempt}" --filter "label=io.vllm-sail.mode=kernel-perf" 2>/dev/null)"; then
+              while IFS= read -r cid || [[ -n "${cid}" ]]; do
+                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
+                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
+                  add_target "${cid}"
+                fi
+              done <<< "${ps_by_label}"
+            fi
+            if ps_by_name="$(docker ps -aq --filter "name=^/${own_name}$" 2>/dev/null)"; then
+              while IFS= read -r cid || [[ -n "${cid}" ]]; do
+                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
+                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
+                  add_target "${cid}"
+                fi
+              done <<< "${ps_by_name}"
+            fi
+          fi
+
+          is_absent_error() {
+            printf '%s\n' "${1:-}" | grep -Eiq 'no such (container|object)'
+          }
+
+          reclaim_failed=0
+          for target in "${targets[@]+"${targets[@]}"}"; do
+            docker stop --time=2 "${target}" >/dev/null 2>&1 || true
+            if rm_err="$(docker rm --force "${target}" 2>&1)"; then
+              continue
+            fi
+            if is_absent_error "${rm_err}"; then
+              if docker inspect --format '{{.Id}}' "${target}" >/dev/null 2>&1; then
+                reclaim_failed=1
+              fi
+              continue
+            fi
+            if insp_err="$(docker inspect --format '{{.Id}}' "${target}" 2>&1)"; then
+              reclaim_failed=1
+              continue
+            fi
+            if ! is_absent_error "${insp_err}"; then
+              reclaim_failed=1
+            fi
+          done
+          rm -f -- "${OWNED_CONTAINERS_FILE:-}" 2>/dev/null || true
+          exit "${reclaim_failed}"
 
       - name: Upload kernel perf diagnostics
         if: always()
