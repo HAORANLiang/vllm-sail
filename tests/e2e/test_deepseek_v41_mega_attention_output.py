@@ -22,6 +22,7 @@ def _case(tokens, per_token):
     layer._uses_channelwise_o_proj = per_token
     layer._einsum_recipe = (1, 1, 32)
     layer._o_proj_block_size = (1, 32)
+    layer.compress_ratio = 0
     layer.padded_heads = 64
     layer.n_wv_group = 8
     layer.n_local_groups = 8
@@ -102,6 +103,7 @@ def test_decode_output_eager_and_full_graph(
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
     layer, q, positions, swa = _case(tokens, per_token)
     context = SimpleNamespace(
+        additional_kwargs={},
         attn_metadata={"swa": swa},
         cudagraph_runtime_mode=getattr(CUDAGraphMode, runtime_mode),
     )
@@ -139,7 +141,9 @@ def test_partial_graph_keeps_caller_owned_buffers(monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
     layer, q, positions, swa = _case(4, True)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        additional_kwargs={},
+        attn_metadata={"swa": swa},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
     with override_forward_context(context):
         _step(layer, q, positions, swa, copy=False)
@@ -166,7 +170,9 @@ def test_decode_removes_80_output_copies(monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
     layer, q, positions, swa = _case(512, True)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        additional_kwargs={},
+        attn_metadata={"swa": swa},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     counts = []
     with override_forward_context(context):

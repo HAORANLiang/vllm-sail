@@ -470,16 +470,18 @@ def test_packed_kv_cache_dtype_follows_nvfp4_switch(gate) -> None:
     assert instance.packed_kv_cache_dtype == "fp8_ds_mla"
 
 
-def test_nvfp4_opt_in_warns_about_accuracy_and_block_stride(gate) -> None:
+def test_nvfp4_opt_in_reports_supported_layout_and_accuracy(gate) -> None:
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
     cls()
-    assert gate.warnings == []
+    assert gate.logs == []
     gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     cls()
-    assert len(gate.warnings) == 1
-    msg = gate.warnings[0][0]
+    assert len(gate.logs) == 1
+    assert gate.warnings == []
+    msg = gate.logs[0][0]
     assert "288B" in msg and "528B" in msg
-    assert "lcm(528,288)=3168" in msg
+    assert "SWA stays 528B" in msg
+    assert "Mixed-width page padding is supported" in msg
     assert "accuracy" in msg
 
 

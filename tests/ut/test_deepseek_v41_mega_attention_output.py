@@ -61,6 +61,8 @@ def decode(gate, modules, monkeypatch):  # noqa: F811
     )
     modules("vllm.forward_context", get_forward_context=lambda: context)
     layer = module.PPUDeepseekV4MegaAttnAttention()
+    # This output-lifetime fixture supplies only the SWA cache to FlashMLA.
+    layer.compress_ratio = 0
     layer.padded_heads = 64
     layer.n_wv_group = 8
     layer.compressed_cache_prefix = "compressed"

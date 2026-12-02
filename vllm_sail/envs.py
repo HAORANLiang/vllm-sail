@@ -147,9 +147,7 @@ def _read_env(name: str) -> tuple[str, str | None]:
     return name, None
 
 
-def _bool(
-    name: str, default: bool | Callable[[], bool]
-) -> Callable[[], bool]:
+def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
     """Read a boolean env var, falling back to aliases only when unset.
 
     ``default`` may be a zero-argument callable for hardware-dependent
@@ -272,9 +270,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_SAIL_DENSE_BF16_DEEPGEMM", _default_on_m890_plus()
     ),
     "VLLM_SAIL_USE_PLA": _bool("VLLM_SAIL_USE_PLA", True),
-    "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED": _bool(
-        "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED", True
-    ),
+    "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED": _bool("VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED", True),
     "VLLM_SAIL_USE_DEEPSELECT": _bool("VLLM_SAIL_USE_DEEPSELECT", True),
     # Fuse the second GEMM's input quantization into DeepGEMM's activation
     # kernel (`silu_and_mul` / `situ_and_mul`) instead of running the activation
@@ -456,9 +452,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Require the metadata-free H64 FP4 path for its supported query geometry.
     # SWA-only layers and small batches retain the existing split-KV dispatch.
-    "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT": _bool(
-        "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", False
-    ),
+    "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT": _bool("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", False),
     # -- Distributed MoE ---------------------------------------------------
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends
     # that can overlap the deferred receive with other compute; setting this to
