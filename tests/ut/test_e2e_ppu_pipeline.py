@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1178,3 +1179,278 @@ def test_runtime_container_kernel_perf_mode() -> None:
     assert "MODEL_PATH" not in kernel_text
     assert "HF_HOME" not in kernel_text
     assert "GSM8K_DATASET_PATH" not in kernel_text
+
+
+def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
+    select = _load_select()
+    default_keys = [
+        item["key"]
+        for item in select.build_recipe_matrix("", "fast_sanity", pr_default=True)[
+            "include"
+        ]
+    ]
+    all_keys = [
+        item["key"]
+        for item in select.build_recipe_matrix("", "fast_sanity", include_all=True)[
+            "include"
+        ]
+    ]
+    assert len(default_keys) == 11
+    assert len(all_keys) == 22
+    assert default_keys == [
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3.1-flash",
+        "qwen3.8-27b",
+        "qwen3.8-flash-next",
+        "step-5-preview",
+    ] or set(default_keys) == {
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3.1-flash",
+        "qwen3.8-27b",
+        "qwen3.8-flash-next",
+        "step-5-preview",
+    }
+    assert (
+        select.build_recipe_matrix("all", "fast_sanity")["include"]
+        == (select.build_recipe_matrix("", "fast_sanity", include_all=True)["include"])
+    )
+    explicit = [
+        item["key"]
+        for item in select.build_recipe_matrix(
+            "glm-5.3-decode,minimax-m3-mxfp4-dp-ep", "fast_sanity"
+        )["include"]
+    ]
+    assert explicit == ["glm-5.3-decode", "minimax-m3-mxfp4-dp-ep"]
+    # model_sanity (Nightly) is unaffected by fast_sanity pr_default.
+    nightly_keys = {
+        item["key"]
+        for item in select.build_recipe_matrix("", "model_sanity")["include"]
+    }
+    assert "minimax-m3-mxfp4" in nightly_keys
+    assert "qwen3.8-flash-next-dp8-ep" in nightly_keys
+
+
+@pytest.mark.parametrize(
+    ("changed_files", "expected_keys"),
+    [
+        (
+            [
+                "tests/ppu/policy/models/glm-5.3-decode.yaml",
+                "tests/ppu/README.md",
+                "tests/ut/test_ppu_recipe.py",
+                ".github/CODEOWNERS",
+            ],
+            ["glm-5.3-decode"],
+        ),
+        (
+            [
+                "./tests/ppu/policy/models/glm-5.3-decode.yaml",
+                "./.github/CODEOWNERS",
+                ".agents/skills/foo.md",
+            ],
+            ["glm-5.3-decode"],
+        ),
+        (
+            ["tests/ppu/recipes/zai-org/GLM-5.3.yaml"],
+            ["glm-5.3-decode", "glm-5.3"],
+        ),
+        (
+            ["tests/e2e/models/_golden/accuracy_qwen3.8-flash-next_890p.json"],
+            ["qwen3.8-flash-next-dp8-ep", "qwen3.8-flash-next"],
+        ),
+        (
+            ["tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml"],
+            ["qwen3.8-27b"],
+        ),
+        (
+            ["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"],
+            [],
+        ),
+    ],
+)
+def test_fast_sanity_asset_only_pr_prunes_unrelated_models(
+    changed_files: list[str], expected_keys: list[str]
+) -> None:
+    select = _load_select()
+    selected = [
+        item["key"]
+        for item in select.build_recipe_matrix(
+            "", "fast_sanity", changed_files=changed_files
+        )["include"]
+    ]
+    assert selected == expected_keys
+
+
+def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
+    select = _load_select()
+    default_set = {
+        item["key"]
+        for item in select.build_recipe_matrix("", "fast_sanity", pr_default=True)[
+            "include"
+        ]
+    }
+    generic = {
+        item["key"]
+        for item in select.build_recipe_matrix(
+            "", "fast_sanity", changed_files=["vllm_sail/platform.py"]
+        )["include"]
+    }
+    assert generic == default_set
+
+    for path in (
+        "vllm_sail/models/deepseek_v41/engram.py",
+        "vllm_sail/patch/bugfix/deepseek_v41_replay_padding.py",
+    ):
+        dsv41 = {
+            item["key"]
+            for item in select.build_recipe_matrix(
+                "",
+                "fast_sanity",
+                changed_files=[path],
+            )["include"]
+        }
+        assert dsv41 == default_set | {"deepseek-v4.1-flash-decode"}
+        assert "deepseek-v4-flash-dp-ep" not in dsv41
+
+    minimax = {
+        item["key"]
+        for item in select.build_recipe_matrix(
+            "",
+            "fast_sanity",
+            changed_files=["vllm_sail/models/minimax_m3_msa/attention.py"],
+        )["include"]
+    }
+    assert minimax == default_set | {
+        "minimax-m3-dp-ep",
+        "minimax-m3-mxfp4",
+        "minimax-m3-mxfp4-dp-ep",
+        "minimax-m3.1-flash-decode",
+    }
+
+    for path in (
+        "vllm_sail/models/glm5_next/ops/kpool_quant.py",
+        "vllm_sail/patch/bugfix/glm5_next_int8_mla_dequant.py",
+    ):
+        glm = {
+            item["key"]
+            for item in select.build_recipe_matrix(
+                "",
+                "fast_sanity",
+                changed_files=[path],
+            )["include"]
+        }
+        assert glm == default_set | {
+            "glm-5.3-decode",
+            "glm-5.3-flash-decode",
+            "glm-5.3-flash-dp-ep",
+        }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vllm_sail/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py",
+        "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
+        "vllm_sail/patch/enhancement/deepep.py",
+        "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
+        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
+        "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
+    ],
+)
+def test_shared_ep_changes_wake_dp_ep_fast_sanity(path: str) -> None:
+    select = _load_select()
+    core = {
+        row["key"]
+        for row in select.build_recipe_matrix(
+            "", changed_files=["vllm_sail/platform.py"]
+        )["include"]
+    }
+    selected = {
+        row["key"]
+        for row in select.build_recipe_matrix("", changed_files=[path])["include"]
+    }
+    assert selected == core | {
+        "deepseek-v4-flash-dp-ep",
+        "deepseek-v4.1-flash-decode",
+        "glm-5.3-flash-dp-ep",
+        "minimax-m3-dp-ep",
+        "minimax-m3-mxfp4-dp-ep",
+        "minimax-m3.1-flash-decode",
+        "qwen3.8-flash-next-dp8-ep",
+    }
+
+
+def test_selector_cli_recipes_flags(tmp_path: Path) -> None:
+    changed = tmp_path / "changed.txt"
+    changed.write_text(
+        "tests/ppu/policy/models/deepseek-v4-flash-dp-ep.yaml\n",
+        encoding="utf-8",
+    )
+    res_changed = subprocess.run(
+        [
+            sys.executable,
+            str(SELECT),
+            "--recipes",
+            "",
+            "fast_sanity",
+            "--changed-files-file",
+            str(changed),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload_changed = json.loads(res_changed.stdout.removeprefix("recipe_matrix="))
+    assert [row["key"] for row in payload_changed["include"]] == [
+        "deepseek-v4-flash-dp-ep"
+    ]
+
+    res_all = subprocess.run(
+        [sys.executable, str(SELECT), "--recipes", "", "fast_sanity", "--include-all"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload_all = json.loads(res_all.stdout.removeprefix("recipe_matrix="))
+    assert len(payload_all["include"]) == 22
+
+    # During rollout, /ci run uses the default branch workflow with the PR selector.
+    legacy_argv = [sys.executable, str(SELECT), "--recipes", "", "fast_sanity"]
+    assert subprocess.check_output(legacy_argv, text=True) == res_all.stdout
+    core_output = subprocess.check_output([*legacy_argv, "--pr-default"], text=True)
+    assert len(json.loads(core_output.removeprefix("recipe_matrix="))["include"]) == 11
+
+    res_bad = subprocess.run(
+        [sys.executable, str(SELECT), "--recipes", "", "fast_sanity", "--unknown-flag"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad.returncode == 1
+    assert "unknown --recipes option" in res_bad.stderr
+
+    res_missing_arg = subprocess.run(
+        [
+            sys.executable,
+            str(SELECT),
+            "--recipes",
+            "",
+            "fast_sanity",
+            "--changed-files-file",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_missing_arg.returncode == 1
+    assert "--changed-files-file requires a file path" in res_missing_arg.stderr

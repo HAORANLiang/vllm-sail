@@ -40,6 +40,8 @@ jobs:
       skip_ppu: ${{ steps.validate.outputs.skip_ppu }}
       existing_build_run_id: ${{ steps.validate.outputs.existing_build_run_id }}
       wheel_source_sha: ${{ steps.validate.outputs.wheel_source_sha }}
+      run_all_tests: ${{ steps.validate.outputs.run_all_tests }}
+      changed_files: ${{ steps.validate.outputs.changed_files }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,6 +80,8 @@ jobs:
       existing_build_run_id: ${{ needs.validate.outputs.existing_build_run_id }}
       resolve_native_donors: true
       wheel_source_sha: ${{ needs.validate.outputs.wheel_source_sha }}
+      run_all_tests: ${{ needs.validate.outputs.run_all_tests == 'true' }}
+      changed_files: ${{ needs.validate.outputs.changed_files }}
 
   report:
     needs: [validate, cpu, ppu]

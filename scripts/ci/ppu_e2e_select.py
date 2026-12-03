@@ -14,36 +14,159 @@ models in each category. Unknown keys are rejected so a typo fails fast. The
 script emits ``matrix=<json>`` for smoke and ``accuracy_matrix=<json>`` for the
 GSM8K accuracy workflow.
 
-``--recipes [SLUGS] [TIER]`` instead selects the model policies under
-``tests/ppu/policy/models`` that define the requested tier (all of them when
-``SLUGS`` is empty) and emits ``recipe_matrix=<json>``. On scheduled Nightly,
-``scheduled_legacy_accuracy_cases`` drops the legacy accuracy cases that a
-policy claims through its ``replaces_legacy_cases`` list; every claim must
-match the legacy case's checkpoint, golden key, board, device count, and
-TP/DP/EP layout, and a mismatch fails the selection instead of silently
+``--recipes [SLUGS] [TIER]`` emits all runnable policies for the requested
+tier as ``recipe_matrix=<json>``, preserving the default-branch workflow
+contract. For Fast Sanity, ``--pr-default`` selects the core PR policies and
+``--changed-files-file PATH`` opts into path-based PR selection. Shared DP/EP
+implementation changes also select derived policies running DP with EP enabled.
+Explicit slugs select those policies; ``--include-all`` disables PR pruning. On
+scheduled Nightly, ``scheduled_legacy_accuracy_cases`` drops the legacy accuracy
+cases that a policy claims through its ``replaces_legacy_cases`` list; every
+claim must match the legacy case's checkpoint, golden key, board, device count,
+and TP/DP/EP layout, and a mismatch fails the selection instead of silently
 keeping both runs.
 """
 
-from __future__ import annotations
-
 import json
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 CI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
-SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
+SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
 }
+NEUTRAL_COMPANION_PREFIXES = (
+    "docs/",
+    ".github/ISSUE_TEMPLATE/",
+    "LICENSES/",
+    ".agents/",
+    "tests/ut/",
+)
+NEUTRAL_COMPANION_FILES = frozenset(
+    {
+        ".github/CODEOWNERS",
+        ".github/SECURITY.md",
+        ".github/pull_request_template.md",
+        ".gitignore",
+        ".pre-commit-config.yaml",
+        "AGENTS.md",
+        "CODEOWNERS",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
+        "benchmarks/README.md",
+        "benchmarks/kernels/fusedmoe_tuning_tools/README.md",
+        "codecov.yml",
+        "tests/e2e/models/_golden/README.md",
+        "tests/e2e/perf/baselines/README.md",
+        "tests/ppu/AUTHORING.md",
+        "tests/ppu/README.md",
+    }
+)
+_DP_EP_FILES = frozenset(
+    {
+        "vllm_sail/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py",
+        "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
+        "vllm_sail/patch/enhancement/deepep.py",
+        "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
+        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
+        "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
+    }
+)
+_MODEL_CODE_PREFIXES = (
+    (
+        "DeepSeek-V4.1",
+        (
+            "vllm_sail/models/deepseek_v41/",
+            "vllm_sail/patch/enhancement/models/deepseek_v41",
+            "vllm_sail/patch/enhancement/deepseek_v41_",
+            "vllm_sail/patch/enhancement/attention/dsv41_",
+            "vllm_sail/patch/bugfix/deepseek_v41_",
+            "tests/e2e/test_deepseek_v41_",
+        ),
+    ),
+    (
+        "DeepSeek-V4",
+        (
+            "vllm_sail/models/deepseek_v4/",
+            "vllm_sail/patch/enhancement/models/deepseek_v4.py",
+            "vllm_sail/patch/enhancement/models/deepseek_v4_",
+            "vllm_sail/patch/bugfix/deepseek_v4_",
+            "csrc/upstream/fused_deepseek_v4_",
+            "tests/e2e/test_deepseek_v4_",
+        ),
+    ),
+    (
+        "GLM-5.3",
+        (
+            "vllm_sail/models/glm5_next/",
+            "vllm_sail/patch/enhancement/models/glm5_next",
+            "vllm_sail/patch/bugfix/glm5_next_",
+            "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/glm_5.json",
+        ),
+    ),
+    (
+        "MiniMax-M3",
+        (
+            "vllm_sail/models/minimax_m3",
+            "vllm_sail/patch/enhancement/models/minimax_m3",
+            "vllm_sail/patch/bugfix/minimax_",
+            "vllm_sail/patch/enhancement/attention/minimax_",
+            "vllm_sail/patch/enhancement/residual/minimax_",
+            "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/minimax_",
+            "csrc/upstream/fused_minimax_m3_",
+            "tests/e2e/tier_b/test_minimax_m3.py",
+        ),
+    ),
+    (
+        "Qwen",
+        (
+            "vllm_sail/models/qwen4_exp/",
+            "vllm_sail/patch/enhancement/models/qwen4_exp_",
+            "vllm_sail/patch/enhancement/models/qwen3_",
+            "vllm_sail/patch/bugfix/qwen4_exp_",
+            "vllm_sail/patch/bugfix/qwen3_",
+            "vllm_sail/patch/performance/qsa_",
+            "vllm_sail/attention/flash_attn/_qsa.py",
+            "vllm_sail/renderers/qwen4exp",
+            "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/qwen3_",
+            "tests/e2e/kernels/test_qsa_fa3_numeric.py",
+        ),
+    ),
+    (
+        "Kimi-",
+        (
+            "vllm_sail/patch/enhancement/models/kimi_",
+            "vllm_sail/patch/bugfix/kimi_",
+            "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/kimi_",
+            "csrc/upstream/fused_kimi_",
+            "tests/e2e/tier_b/test_kimi_k3.py",
+        ),
+    ),
+    (
+        "Step-5",
+        (
+            "vllm_sail/models/step5/",
+            "vllm_sail/step5_",
+            "vllm_sail/profiling/step5_",
+            "vllm_sail/patch/enhancement/models/step5_",
+            "vllm_sail/patch/bugfix/step5_",
+            "vllm_sail/patch/performance/step5_",
+            "csrc/plugin/step5/",
+        ),
+    ),
+)
 
 
 def _category(entry: dict) -> str:
     return entry.get("category", "smoke")
 
 
-def _select(catalog: list[dict], models: str, category: str) -> list[dict]:
+def _select(catalog: list, models: str, category: str) -> list:
     by_key = {entry["key"]: entry for entry in catalog}
     requested = [item.strip() for item in models.split(",") if item.strip()]
     unknown = [key for key in requested if key not in by_key]
@@ -56,7 +179,7 @@ def _select(catalog: list[dict], models: str, category: str) -> list[dict]:
     return [entry for entry in entries if _category(entry) == category]
 
 
-def build_matrix(catalog: list[dict], models: str) -> dict:
+def build_matrix(catalog: list, models: str) -> dict:
     """Return smoke entries plus the aliases default-branch callers read."""
     include = []
     for entry in _select(catalog, models, "smoke"):
@@ -76,7 +199,7 @@ def build_matrix(catalog: list[dict], models: str) -> dict:
     return {"include": include}
 
 
-def build_accuracy_matrix(catalog: list[dict], models: str) -> dict:
+def build_accuracy_matrix(catalog: list, models: str) -> dict:
     """Return the evaluator matrix for accuracy catalog entries only.
 
     Two identifiers travel with every entry:
@@ -120,9 +243,9 @@ def _recipe_entries(
     models: str,
     tier: str,
     *,
-    hardware: str | None = "zhenwu_m890",
-    max_devices: int | None = None,
-) -> Iterator[tuple[dict, list[str], dict]]:
+    hardware="zhenwu_m890",
+    max_devices=None,
+):
     if str(CI_DIR) not in sys.path:
         sys.path.insert(0, str(CI_DIR))
     import ppu_recipe
@@ -190,25 +313,171 @@ def _recipe_entries(
         )
 
 
+def _normalize_repo_path(raw: str) -> str:
+    posix = Path(raw.strip().replace("\\", "/")).as_posix()
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return "" if posix == "." else posix
+
+
+def _is_neutral_companion(path: str) -> bool:
+    return path in NEUTRAL_COMPANION_FILES or path.startswith(
+        NEUTRAL_COMPANION_PREFIXES
+    )
+
+
+def _is_model_scoped_test_asset(path: str) -> bool:
+    return (
+        path.startswith(
+            (
+                "tests/ppu/recipes/",
+                "tests/ppu/policy/models/",
+                "tests/ppu/policy/probes/",
+            )
+        )
+        and path.endswith((".yaml", ".yml"))
+    ) or (
+        path.startswith("tests/e2e/models/_golden/accuracy_") and path.endswith(".json")
+    )
+
+
+def _model_code_matches_recipe(path: str, recipe_path: str) -> bool:
+    for token, prefixes in _MODEL_CODE_PREFIXES:
+        if token in recipe_path:
+            return path.startswith(prefixes)
+    return False
+
+
+def _uses_dp_ep(resolved: dict) -> bool:
+    import ppu_recipe
+
+    return resolved["dp_size"] > 1 and ppu_recipe._effective_bool_flag(
+        ppu_recipe._parse_flag_entries(resolved["flags"]),
+        "--enable-expert-parallel",
+        ("--no-enable-expert-parallel", "--disable-expert-parallel"),
+        default=False,
+        context=resolved["model_id"],
+    )
+
+
+def _probe_targets_policy(
+    probe_path: str, slug: str, pol_doc: dict, recipe_path: str
+) -> bool:
+    stem = Path(probe_path).stem
+    if stem == slug or stem.startswith(slug + "-"):
+        return True
+    full_probe = REPO_ROOT / probe_path
+    if full_probe.is_file():
+        try:
+            import ppu_recipe
+
+            probe_doc = ppu_recipe._load_yaml(full_probe)
+        except Exception:
+            return False
+        if isinstance(probe_doc, dict):
+            if probe_doc.get("recipe") == recipe_path:
+                return True
+            if pol_doc.get("model_id") and probe_doc.get("model_id") == pol_doc.get(
+                "model_id"
+            ):
+                return True
+    return False
+
+
+def _is_asset_touched(
+    entry: dict, pol_doc: dict, resolved: dict, substantive: set
+) -> bool:
+    slug = entry["key"]
+    rec_rel = entry["recipe_path"]
+    if entry["policy_path"] in substantive or rec_rel in substantive:
+        return True
+    gkey = resolved.get("golden_model_key")
+    if gkey:
+        for chip in ("890p", "810e"):
+            if f"tests/e2e/models/_golden/accuracy_{gkey}_{chip}.json" in substantive:
+                return True
+    return any(
+        _probe_targets_policy(path, slug, pol_doc, rec_rel)
+        for path in substantive
+        if path.startswith("tests/ppu/policy/probes/")
+        and path.endswith((".yaml", ".yml"))
+    )
+
+
+def _partition_changed_files(changed_files) -> tuple:
+    normalized = set()
+    for raw in changed_files or ():
+        if isinstance(raw, str):
+            norm = _normalize_repo_path(raw)
+            if norm:
+                normalized.add(norm)
+    substantive = {p for p in normalized if not _is_neutral_companion(p)}
+    asset_only = bool(substantive) and all(
+        _is_model_scoped_test_asset(p) for p in substantive
+    )
+    return substantive, asset_only
+
+
+def is_asset_only_changed_files(changed_files) -> bool:
+    """Return True when every substantive changed path is a model-scoped test asset."""
+    _, asset_only = _partition_changed_files(changed_files)
+    return asset_only
+
+
 def build_recipe_matrix(
     models: str,
     tier: str = "fast_sanity",
     *,
-    hardware: str | None = "zhenwu_m890",
-    max_devices: int | None = None,
+    hardware="zhenwu_m890",
+    max_devices=None,
+    changed_files=None,
+    include_all: bool = False,
+    pr_default: bool = False,
 ) -> dict:
-    """Select all policies defining the tier, or require it for each explicit key."""
-    return {
-        "include": [
-            entry
-            for entry, _, _ in _recipe_entries(
-                models, tier, hardware=hardware, max_devices=max_devices
-            )
-        ]
-    }
+    """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
+    if models.strip() == "all":
+        models = ""
+        include_all = True
+    runnable = list(
+        _recipe_entries(models, tier, hardware=hardware, max_devices=max_devices)
+    )
+    prune_for_pr = pr_default or changed_files is not None
+    if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
+        return {"include": [entry for entry, _, _ in runnable]}
+
+    import ppu_recipe
+
+    substantive, asset_only = _partition_changed_files(changed_files)
+    dp_ep_changed = not _DP_EP_FILES.isdisjoint(substantive)
+
+    include = []
+    for entry, _, resolved in runnable:
+        pol_doc = ppu_recipe._load_yaml(REPO_ROOT / entry["policy_path"])
+        is_pr_default = pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
+        if not substantive:
+            if is_pr_default:
+                include.append(entry)
+            continue
+        asset_hit = _is_asset_touched(entry, pol_doc, resolved, substantive)
+        if asset_only:
+            if asset_hit:
+                include.append(entry)
+            continue
+        code_hit = any(
+            _model_code_matches_recipe(path, entry["recipe_path"])
+            for path in substantive
+        )
+        if (
+            is_pr_default
+            or asset_hit
+            or code_hit
+            or (dp_ep_changed and _uses_dp_ep(resolved))
+        ):
+            include.append(entry)
+    return {"include": include}
 
 
-def _parallelism(flags: list[str]) -> tuple[int, int, bool]:
+def _parallelism(flags: list) -> tuple:
     from ppu_recipe import _parse_flag_entries
 
     values = {name: value for name, value, _ in _parse_flag_entries(flags)}
@@ -219,11 +488,11 @@ def _parallelism(flags: list[str]) -> tuple[int, int, bool]:
     )
 
 
-def scheduled_legacy_accuracy_cases(selected: list[dict]) -> list[str]:
+def scheduled_legacy_accuracy_cases(selected: list) -> list:
     """Keep legacy cases not covered by the scheduled default Recipe matrix."""
     catalog = build_accuracy_matrix(json.loads(CATALOG.read_text()), "")["include"]
     by_case = {entry["case_id"]: entry for entry in catalog}
-    replacements: dict[str, str] = {}
+    replacements = {}
     for recipe, case_ids, resolved in _recipe_entries("", "model_sanity"):
         slug = recipe["key"]
         for case_id in case_ids:
@@ -261,11 +530,44 @@ def scheduled_legacy_accuracy_cases(selected: list[dict]) -> list[str]:
     ]
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
-        models = argv[1] if len(argv) > 1 else ""
-        tier = argv[2] if len(argv) > 2 else "fast_sanity"
-        recipe_matrix = build_recipe_matrix(models, tier=tier)
+        include_all = False
+        pr_default = False
+        changed_files = None
+        positionals = []
+        idx = 1
+        while idx < len(argv):
+            token = argv[idx]
+            if token == "--include-all":
+                include_all = True
+                idx += 1
+            elif token == "--pr-default":
+                pr_default = True
+                idx += 1
+            elif token == "--changed-files-file":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--changed-files-file requires a file path")
+                changed_files = (
+                    Path(argv[idx + 1]).read_text(encoding="utf-8").splitlines()
+                )
+                idx += 2
+            elif token.startswith("-"):
+                raise ValueError(f"unknown --recipes option: {token!r}")
+            else:
+                positionals.append(token)
+                idx += 1
+        if len(positionals) > 2:
+            raise ValueError("expected at most [SLUGS] [TIER] after --recipes")
+        models = positionals[0] if positionals else ""
+        tier = positionals[1] if len(positionals) > 1 else "fast_sanity"
+        recipe_matrix = build_recipe_matrix(
+            models,
+            tier=tier,
+            changed_files=changed_files,
+            include_all=include_all,
+            pr_default=pr_default,
+        )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")
         return 0
     models = argv[0] if argv else ""

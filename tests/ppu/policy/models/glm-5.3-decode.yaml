@@ -5,6 +5,7 @@ variant: default
 hardware: zhenwu_m890
 tiers:
   fast_sanity:
+    pr_default: false
     dummy_weights: true
     layer_override: auto
     fallback_full_layers: true

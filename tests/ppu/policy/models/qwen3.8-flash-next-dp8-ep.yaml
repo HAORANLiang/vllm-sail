@@ -10,6 +10,7 @@ accuracy_gate:
   save_per_question: true
 tiers:
   fast_sanity:
+    pr_default: false
     dummy_weights: true
     layer_override: auto
     fallback_full_layers: true

@@ -5002,10 +5002,15 @@ def validate_policy_structure(
                     "cache",
                     "preset",
                     "probe",
+                    "pr_default",
                 },
                 required={"dummy_weights", "cache", "probe"},
                 context=f"{context}.tiers.fast_sanity",
             )
+            if "pr_default" in fs and type(fs["pr_default"]) is not bool:
+                raise ValidationError(
+                    f"{context}.tiers.fast_sanity.pr_default must be boolean"
+                )
             if fs["cache"] != "enabled":
                 raise ValidationError(
                     f"{context}.tiers.fast_sanity.cache must be 'enabled'"
@@ -5782,6 +5787,11 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["preset"],
         )
         gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
+        pr_mode = (
+            "PR core"
+            if pol_doc.get("tiers", {}).get("fast_sanity", {}).get("pr_default", True)
+            else "PR on-change"
+        )
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5790,7 +5800,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     entry["recipe_path"],
                     base_dir=doc_dir,
                 ),
-                f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}",
+                f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']} ({pr_mode})",
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_fast_sanity_weights(pol_doc, resolved),
@@ -5906,6 +5916,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
+        "- **PR default tiering in `fast_sanity`**: Policies with `tiers.fast_sanity.pr_default: true` (default, labeled `PR core`) run on general code PRs; derived policies with `pr_default: false` (`PR on-change`) wake up when their recipe/policy/golden/probe or model-specific code changes, when explicitly requested, or when `ready-run-all-tests` is set. Recipe/policy/golden/probe-only PRs prune unrelated models and run only the affected policies.",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
