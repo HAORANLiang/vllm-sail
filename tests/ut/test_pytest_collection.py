@@ -3,12 +3,82 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
+_RUNTIME_IMPORTORSKIP_TARGETS = frozenset({"torch", "vllm", "triton"})
+
+
+def _first_string_arg(node: ast.Call, kw_name: str) -> str | None:
+    target_node = node.args[0] if node.args else None
+    if target_node is None:
+        for kw in node.keywords:
+            if kw.arg == kw_name:
+                target_node = kw.value
+                break
+    if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+        return target_node.value
+    return None
+
+
+def _has_runtime_importorskip(source: str) -> bool:
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_importorskip = (
+            isinstance(func, ast.Name) and func.id == "importorskip"
+        ) or (isinstance(func, ast.Attribute) and func.attr == "importorskip")
+        if not is_importorskip:
+            continue
+        modname = _first_string_arg(node, "modname")
+        if modname and modname.split(".")[0] in _RUNTIME_IMPORTORSKIP_TARGETS:
+            return True
+    return False
+
+
+def validate_skip_ppu_ut_partition(
+    *,
+    root: Path,
+    skip_files: set[str],
+    skip_prefixes: tuple[str, ...],
+    cpu_by_file: dict[str, int],
+    pin_by_file: dict[str, int],
+) -> None:
+    """Enforce that PPU-skip UT entries only cover pure-CPU tests."""
+    for rel, pin_count in sorted(pin_by_file.items()):
+        if pin_count > 0 and (rel in skip_files or rel.startswith(skip_prefixes)):
+            raise AssertionError(
+                f"{rel} has {pin_count} pin-UT items and must not skip PPU"
+            )
+    ut_root = root / "tests" / "ut"
+    prefix_py_files = (
+        {
+            p.relative_to(root).as_posix()
+            for p in ut_root.rglob("*.py")
+            if p.is_file() and p.relative_to(root).as_posix().startswith(skip_prefixes)
+        }
+        if ut_root.is_dir()
+        else set()
+    )
+    checked_ut_files = sorted(
+        {p for p in skip_files if p.startswith("tests/ut/")} | prefix_py_files
+    )
+    for rel in checked_ut_files:
+        target = root / rel
+        if not target.is_file():
+            raise AssertionError(f"SKIP_PPU_FILES entry does not exist: {rel}")
+        if cpu_by_file.get(rel, 0) <= 0:
+            raise AssertionError(f"SKIP_PPU entry has no CPU UT items: {rel}")
+        if pin_by_file.get(rel, 0) != 0:
+            raise AssertionError(f"SKIP_PPU entry has pin-UT items: {rel}")
+        if _has_runtime_importorskip(target.read_text(encoding="utf-8")):
+            raise AssertionError(f"SKIP_PPU entry uses runtime importorskip: {rel}")
 
 
 def test_same_basename_modules_collect_together(tmp_path: Path) -> None:
@@ -72,17 +142,30 @@ class UTPartition:
         ]
         if missing:
             raise pytest.UsageError("Missing upstream_source markers: " + ", ".join(missing))
-        cpu_ids = {
-            item.nodeid for item in items
-            if cpu.evaluate(lambda mark: mark in item.keywords)
-        }
-        pin_ids = {
-            item.nodeid for item in items
-            if pin.evaluate(lambda mark: mark in item.keywords)
-        }
+        cpu_ids = set()
+        pin_ids = set()
+        cpu_by_file = {}
+        pin_by_file = {}
+        for item in items:
+            rel = Path(item.fspath).resolve().relative_to(Path.cwd().resolve()).as_posix()
+            if cpu.evaluate(lambda mark: mark in item.keywords):
+                cpu_ids.add(item.nodeid)
+                cpu_by_file[rel] = cpu_by_file.get(rel, 0) + 1
+            if pin.evaluate(lambda mark: mark in item.keywords):
+                pin_ids.add(item.nodeid)
+                pin_by_file[rel] = pin_by_file.get(rel, 0) + 1
         all_ids = {item.nodeid for item in items}
         assert not cpu_ids & pin_ids, sorted(cpu_ids & pin_ids)
         assert cpu_ids | pin_ids == all_ids, sorted(all_ids - cpu_ids - pin_ids)
+        from scripts.ci import ppu_ci_command
+        from tests.ut.test_pytest_collection import validate_skip_ppu_ut_partition
+        validate_skip_ppu_ut_partition(
+            root=Path.cwd().resolve(),
+            skip_files=ppu_ci_command.SKIP_PPU_FILES,
+            skip_prefixes=ppu_ci_command.SKIP_PPU_PREFIXES,
+            cpu_by_file=cpu_by_file,
+            pin_by_file=pin_by_file,
+        )
         print(f"UT partition: CPU={len(cpu_ids)}, pin={len(pin_ids)}, overlap=0")
 
 raise SystemExit(pytest.main(
@@ -100,3 +183,107 @@ raise SystemExit(pytest.main(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "UT partition:" in result.stdout
+
+
+def test_skip_ppu_ut_guard_rejects_pin_marked_or_runtime_skipped_files(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    ok_file = tmp_path / "tests" / "ut" / "test_ok.py"
+    ok_file.parent.mkdir(parents=True)
+    ok_file.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    validate_skip_ppu_ut_partition(
+        root=tmp_path,
+        skip_files={"tests/ut/test_ok.py"},
+        skip_prefixes=("tests/ut/fixtures/",),
+        cpu_by_file={"tests/ut/test_ok.py": 1},
+        pin_by_file={},
+    )
+
+    with pytest.raises(AssertionError, match="pin-UT items"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_ok.py"},
+            skip_prefixes=(),
+            cpu_by_file={"tests/ut/test_ok.py": 1},
+            pin_by_file={"tests/ut/test_ok.py": 1},
+        )
+
+    with pytest.raises(AssertionError, match="must not skip PPU"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files=set(),
+            skip_prefixes=("tests/ut/fixtures/",),
+            cpu_by_file={},
+            pin_by_file={"tests/ut/fixtures/test_pin.py": 1},
+        )
+
+    with pytest.raises(AssertionError, match="does not exist"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_missing.py"},
+            skip_prefixes=(),
+            cpu_by_file={},
+            pin_by_file={},
+        )
+
+    with pytest.raises(AssertionError, match="no CPU UT items"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_ok.py"},
+            skip_prefixes=(),
+            cpu_by_file={},
+            pin_by_file={},
+        )
+
+    skip_file = tmp_path / "tests" / "ut" / "test_runtime_skip.py"
+    skip_file.write_text(
+        'import pytest\n\ndef test_rt():\n    pytest.importorskip("torch")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_runtime_skip.py"},
+            skip_prefixes=(),
+            cpu_by_file={"tests/ut/test_runtime_skip.py": 1},
+            pin_by_file={},
+        )
+
+    skip_kw_file = tmp_path / "tests" / "ut" / "test_runtime_kw_skip.py"
+    skip_kw_file.write_text(
+        'import pytest\n\ndef test_rt():\n    pytest.importorskip(modname="torch")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_runtime_kw_skip.py"},
+            skip_prefixes=(),
+            cpu_by_file={"tests/ut/test_runtime_kw_skip.py": 1},
+            pin_by_file={},
+        )
+
+    prefix_test = tmp_path / "tests" / "ut" / "fixtures" / "test_gdn_mtp_reference.py"
+    prefix_test.parent.mkdir(parents=True, exist_ok=True)
+    prefix_test.write_text(
+        'import pytest\ntorch = pytest.importorskip("torch")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="no CPU UT items|runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files=set(),
+            skip_prefixes=("tests/ut/fixtures/",),
+            cpu_by_file={},
+            pin_by_file={},
+        )
+    with pytest.raises(AssertionError, match="runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files=set(),
+            skip_prefixes=("tests/ut/fixtures/",),
+            cpu_by_file={"tests/ut/fixtures/test_gdn_mtp_reference.py": 1},
+            pin_by_file={},
+        )

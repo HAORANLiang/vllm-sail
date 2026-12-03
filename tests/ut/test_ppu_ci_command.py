@@ -1459,6 +1459,50 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
     [
         [{"filename": "docs/guide.md", "status": "modified"}],
         [{"filename": "README.md", "status": "modified"}],
+        [
+            {"filename": ".github/release.yml", "status": "added"},
+            {
+                "filename": ".agents/skills/vllm-sail-release-notes/SKILL.md",
+                "status": "added",
+            },
+        ],
+        [{"filename": "vllm_sail/patch/README.md", "status": "modified"}],
+        [
+            {"filename": "tools/render_env_docs.py", "status": "modified"},
+            {
+                "filename": "docs/user_guide/environment_variables.md",
+                "status": "modified",
+            },
+        ],
+        [
+            {"filename": "tests/e2e/models/_golden/.gitignore", "status": "modified"},
+            {"filename": "tests/e2e/models/_golden/.gitkeep", "status": "modified"},
+            {"filename": "tests/e2e/models/_reports/.gitignore", "status": "modified"},
+            {"filename": "tests/e2e/perf/baselines/.gitignore", "status": "modified"},
+            {"filename": "tests/e2e/perf/baselines/.gitkeep", "status": "modified"},
+        ],
+        [
+            {
+                "filename": ".github/workflows/notify-ci-authorized.yml",
+                "status": "modified",
+            },
+            {
+                "filename": ".github/workflows/recipe-validate.yaml",
+                "status": "modified",
+            },
+        ],
+        [
+            {
+                "filename": "tests/ut/fixtures/evalscope_1_14_1_gsm8k_report_v2.json",
+                "status": "modified",
+            },
+            {"filename": "tests/ut/test_model_sanity_runner.py", "status": "modified"},
+        ],
+        [
+            {"filename": "scripts/ci/ppu_notify_summary.py", "status": "modified"},
+            {"filename": "scripts/ci/ppu_notify_nightly.py", "status": "modified"},
+            {"filename": "tests/ut/test_ppu_notify_summary.py", "status": "modified"},
+        ],
         [{"filename": ".github/ISSUE_TEMPLATE/bug_report.yml", "status": "modified"}],
         [{"filename": ".github/CODEOWNERS", "status": "modified"}],
         [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
@@ -1511,7 +1555,23 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
             {"filename": "vllm_sail/platform.py", "status": "modified"},
         ],
         [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
+        [{"filename": ".github/workflows/release.yaml", "status": "modified"}],
+        [
+            {"filename": "tools/render_env_docs.py", "status": "modified"},
+            {"filename": "vllm_sail/envs.py", "status": "modified"},
+        ],
         [{"filename": "tests/e2e/test_model.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_recipe.py", "status": "modified"}],
+        [
+            {"filename": "scripts/ci/ppu_notify_summary.py", "status": "modified"},
+            {"filename": "scripts/ci/ppu_recipe_runner.py", "status": "modified"},
+        ],
+        [
+            {
+                "filename": "benchmarks/kernels/benchmark_ep_scatters.py",
+                "status": "modified",
+            }
+        ],
         [{"filename": "MANIFEST.in", "status": "modified"}],
         [{"filename": "requirements/ppu.txt", "status": "modified"}],
         [{"filename": "docs/new.md", "status": "renamed"}],
