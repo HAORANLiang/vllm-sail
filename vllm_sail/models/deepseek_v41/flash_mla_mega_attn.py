@@ -14,9 +14,10 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 * the PPU API allocates and *returns* ``(out_fp8, out_sf, ...)`` instead of
   writing in place into caller-provided buffers. Unpadded, decode-only steps
   hand those tensors directly to ``wo_a`` in eager execution and full CUDA
-  graphs. Mixed batches, padded steps and partial graphs still copy into
-  the caller-owned token slices; partial graph replay needs their stable
-  addresses. The scale format follows the loaded ``wo_a`` or the existing
+  graphs. With FlashMLA ``PREFILL_OUTPUT_ABI=1``, prefill writes directly to
+  caller-owned data/scale slices, including mixed batches, padded steps and
+  partial graphs. Older wheels retain the prefill copy path. The scale format
+  follows the loaded ``wo_a`` or the existing
   ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` override;
 * ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (identical metadata and KV
   geometry per upstream's own note) and ``packed_kv_cache_dtype`` defaults to
@@ -924,7 +925,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
+        """Fused prefill over gathered bf16 KV into caller-owned token slices.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
         retained workspace and index combining). Compressed columns can be
@@ -958,6 +959,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             has_compressed=not swa_only,
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
+        writes_output = getattr(_fused_api(), "PREFILL_OUTPUT_ABI", None) == 1
+        if not writes_output:
+            logger.info_once(
+                "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
+                "prefill retains output copies. Install a FlashMLA wheel with "
+                "caller-owned prefill output support to remove them."
+            )
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
         index_specs = (
@@ -1075,6 +1083,16 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 d_v=_HEAD_DIM_V,
                 attn_sink=self.attn_sink,
                 topk_length=combined_lens,
+                **(
+                    {"out_data": chunk_out.data, "out_scale": chunk_out.scale}
+                    if writes_output
+                    else {}
+                ),
             )
-            chunk_out.data.copy_(out_fp8)
-            chunk_out.scale.copy_(out_sf)
+            # The output ABI writes the original allocation, not a rebound
+            # _token_slice wrapper. Every chunk owns a disjoint row range;
+            # mixed decode rows and DP padding are left to forward_mqa. This
+            # also preserves the addresses captured by a later graph segment.
+            if not writes_output:
+                chunk_out.data.copy_(out_fp8)
+                chunk_out.scale.copy_(out_sf)
