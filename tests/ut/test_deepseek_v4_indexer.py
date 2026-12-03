@@ -61,6 +61,7 @@ def installed(monkeypatch, patch_utils_module):
         f"{BASE}.nvidia.model",
         _select_dsv4_attn_cls=lambda _: attention_cls,
         DeepseekV4MoE=DeepseekV4MoE,
+        DeepseekV4MLP=type("DeepseekV4MLP", (), {"forward": lambda self, x: x}),
     )
     module("vllm_sail.models.deepseek_v4.flashmla", DeepseekV4FlashMLAAttention=object)
     module(
