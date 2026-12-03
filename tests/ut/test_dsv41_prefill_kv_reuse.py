@@ -100,9 +100,7 @@ def prefill(gate, modules, monkeypatch, request):
     modules("vllm.forward_context", get_forward_context=lambda: state.context)
     state.workspace = Workspace()
     monkeypatch.setattr(mod, "current_workspace_manager", lambda: state.workspace)
-    monkeypatch.setattr(
-        mod, "_fused_api", lambda: NS(PREFILL_OUTPUT_ABI=request.param)
-    )
+    monkeypatch.setattr(mod, "_fused_api", lambda: NS(PREFILL_OUTPUT_ABI=request.param))
 
     def gather(out, cache, *, seq_lens, gather_lens, block_table, block_size, offset):
         state.gathers.append((cache.kind, cache.value, offset, tuple(seq_lens)))

@@ -96,7 +96,8 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     modules(
         "vllm.platforms",
         current_platform=SimpleNamespace(
-            is_ppu=lambda: platform.ppu, is_device_capability=lambda cap: False,
+            is_ppu=lambda: platform.ppu,
+            is_device_capability=lambda cap: False,
             get_device_name=lambda index: "ZW-M890P" if index == 0 else "PPU-ZW810E",
         ),
     )

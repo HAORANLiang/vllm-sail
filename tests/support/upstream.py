@@ -260,7 +260,8 @@ def _missing_required_arguments(bound: inspect.BoundArguments) -> list[str]:
         p.name
         for p in bound.signature.parameters.values()
         if p.default is inspect.Parameter.empty
-        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and p.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         and p.name not in bound.arguments
     ]
 
