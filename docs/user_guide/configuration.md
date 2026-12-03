@@ -39,6 +39,8 @@ application in the allowlist.
 | `VLLM_SAIL_QSA_KERNEL` | `auto` on PPU | `auto`, `cuda`, `triton`; selects the Qwen4Exp QSA sparse-attention kernel |
 | `VLLM_SAIL_FUSED_RMSNORM_QUANT` | `0` | Enable supported fused RMSNorm and quantization paths |
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | Enable the optimized token-group quantization path |
+| `VLLM_SAIL_OPT_PER_TOKEN_FP8` | `0` | On Zhenwu M890, use the native row quantizer for contiguous BF16 activations with dynamic per-token E4M3 scaling |
+| `VLLM_SAIL_FUSE_SHARED_SILU_FP8` | `0` | On Zhenwu M890, fuse clamped SwiGLU with per-token quantization for DeepSeek V4/V4.1 shared experts whose down projection consumes prequantized FP8 |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | Use Triton dynamic per-token INT8 quantization |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | Use the deferred receive hook; `0` selects the event-based fallback |
 

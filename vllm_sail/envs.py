@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_SAIL_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_SAIL_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_STEP5_DSA_SCORES: str = "v0"
@@ -99,6 +101,8 @@ if TYPE_CHECKING:
     VLLM_PPU_USE_TRITON_INT8_QUANT: bool = True
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_PPU_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_PPU_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_PPU_STEP5_DSA_SCORES: str = "v0"
     VLLM_PPU_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_PPU_STEP5_DSA_SCORE_DECODE: str = "v0"
@@ -322,6 +326,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SAIL_FP8_LOAD_POLICY": _choice(
         "VLLM_SAIL_FP8_LOAD_POLICY", None, ("native", "bf16", "int8")
     ),
+    "VLLM_SAIL_OPT_PER_TOKEN_FP8": _bool("VLLM_SAIL_OPT_PER_TOKEN_FP8", False),
+    "VLLM_SAIL_FUSE_SHARED_SILU_FP8": _bool("VLLM_SAIL_FUSE_SHARED_SILU_FP8", False),
     "VLLM_SAIL_ENABLE_FP8_TO_INT8": _bool("VLLM_SAIL_ENABLE_FP8_TO_INT8", False),
     # Decode-time logits backend for the glm5_next kpool indexer.
     # ``paged`` (default) calls the paged INT8 logits kernel directly. The
