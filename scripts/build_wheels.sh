@@ -31,7 +31,7 @@ the active Python environment, preserving SDK package versions. It does not
 install runtime dependencies or the resulting vllm-sail wheel. Pip uses your
 current index configuration. Rustup is bootstrapped if missing; its toolchain
 comes from vLLM's rust-toolchain.toml. RUSTUP_DIST_SERVER/RUSTUP_UPDATE_ROOT
-can override the build pipeline's default rsproxy.cn mirrors.
+can override the build pipeline's default static.rust-lang.org endpoints.
 
 Outputs: wheels/vllm/*.whl, wheels/vllm-sail/*.whl, wheels/recipes.tar.gz,
 wheels/wheel-manifest.json, build-manifest.txt and logs/ (including
