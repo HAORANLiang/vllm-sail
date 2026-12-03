@@ -1,0 +1,3 @@
+interface:
+  display_name: "vLLM SAIL release notes"
+  short_description: "Draft evidence-backed vLLM SAIL release notes and a DingTalk sign-off checklist"
