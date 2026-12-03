@@ -91,8 +91,8 @@ class Workspace:
         self.slots.pop(self.lane, None)
 
 
-@pytest.fixture
-def prefill(gate, modules, monkeypatch):
+@pytest.fixture(params=[0, 1], ids=["allocating-output", "caller-owned-output"])
+def prefill(gate, modules, monkeypatch, request):
     mod = gate.module
     monkeypatch.setattr(mod.torch, "int32", "int32", raising=False)
     monkeypatch.setattr(mod.torch, "bfloat16", "bf16", raising=False)
@@ -100,6 +100,9 @@ def prefill(gate, modules, monkeypatch):
     modules("vllm.forward_context", get_forward_context=lambda: state.context)
     state.workspace = Workspace()
     monkeypatch.setattr(mod, "current_workspace_manager", lambda: state.workspace)
+    monkeypatch.setattr(
+        mod, "_fused_api", lambda: NS(PREFILL_OUTPUT_ABI=request.param)
+    )
 
     def gather(out, cache, *, seq_lens, gather_lens, block_table, block_size, offset):
         state.gathers.append((cache.kind, cache.value, offset, tuple(seq_lens)))
@@ -119,6 +122,11 @@ def prefill(gate, modules, monkeypatch):
     def fused(kind, **kwargs):
         assert kind == "prefill"
         state.inputs.append((kwargs["kv"].values(), kwargs["indices"].values()))
+        if request.param == 1:
+            kwargs["out_data"].fill_(0)
+            kwargs["out_scale"].fill_(0)
+            return kwargs["out_data"], kwargs["out_scale"], None, None
+        assert "out_data" not in kwargs and "out_scale" not in kwargs
         result = Tensor((kwargs["q"].shape[0],))
         result.fill_(0)
         return result, result, None, None

@@ -255,6 +255,16 @@ def bound_value_problems(
     ]
 
 
+def _missing_required_arguments(bound: inspect.BoundArguments) -> list[str]:
+    return [
+        p.name
+        for p in bound.signature.parameters.values()
+        if p.default is inspect.Parameter.empty
+        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and p.name not in bound.arguments
+    ]
+
+
 def compatibility_problems(replacement: ast.AST, upstream: ast.AST) -> list[str]:
     """Check representative calls, including positional meaning and required args.
 
@@ -304,6 +314,8 @@ def compatibility_problems(replacement: ast.AST, upstream: ast.AST) -> list[str]
                     original = up.bind(*call_args, **call_kwargs)
                 except TypeError:
                     continue  # Not a call accepted by upstream.
+                if _missing_required_arguments(original):
+                    continue
                 try:
                     bound = rep.bind(*call_args, **call_kwargs)
                 except TypeError as exc:
@@ -311,5 +323,11 @@ def compatibility_problems(replacement: ast.AST, upstream: ast.AST) -> list[str]
                         f"{len(call_args)} positional, keywords {sorted(call_kwargs)}: {exc}"
                     )
                     continue
+                # Some Python versions put a positional-only name in **kwargs
+                # without rejecting the still-unbound required parameter.
+                problems.extend(
+                    f"required argument {name!r} is not bound"
+                    for name in _missing_required_arguments(bound)
+                )
                 problems.extend(bound_value_problems(original, bound))
     return sorted(set(problems))
