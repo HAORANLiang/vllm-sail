@@ -14,6 +14,8 @@ _MANAGER = "vllm.v1.worker.gpu.cudagraph_utils"
 _MANAGER_TARGET = f"{_MANAGER}.CudaGraphManager.capture"
 _INDEXER = "vllm.models.deepseek_v4.attention"
 _INDEXER_TARGET = f"{_INDEXER}.DeepseekV4Indexer.forward"
+_SPECULATOR_MODULE = "vllm.v1.worker.gpu.spec_decode.dflash.speculator"
+_SPECULATOR_CAPTURE = "DFlashSpeculator.capture"
 _REMOVE_WHEN = (
     "Upstream graph warmup exercises the V4 indexer query projection and "
     "quantization even when all short-context candidates are selected."
@@ -78,3 +80,29 @@ def indexer_forward(
         self, hidden_states, qr, compressed_kv_score, indexer_weights,
         positions, rotary_emb, qr_scale, skip_compressor,
     )
+
+
+@patch(
+    _SPECULATOR_MODULE,
+    _SPECULATOR_CAPTURE,
+    reason=(
+        "PPU DSpark warmup must wait for target and decoder-replay capture "
+        "work before launching draft MegaMoE on a new capture stream. "
+        "Otherwise outstanding EP work can stall the first draft warmup."
+    ),
+    remove_when=(
+        "The GPU runner joins all target and decoder-replay capture streams "
+        "before beginning DSpark capture."
+    ),
+)
+def capture_speculator(self):
+    if (
+        current_platform.is_ppu()
+        and self.vllm_config.speculative_config.use_dspark()
+    ):
+        # This is a startup synchronization before the eager draft warmup.
+        torch.cuda.synchronize(self.device)
+    original = getattr(capture_speculator, PATCH_MARKER)[
+        f"{_SPECULATOR_MODULE}.{_SPECULATOR_CAPTURE}"
+    ]
+    return original(self)

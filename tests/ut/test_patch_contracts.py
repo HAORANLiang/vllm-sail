@@ -661,6 +661,9 @@ def test_every_unresolved_installation_has_a_feature_contract():
             "module_name",
             "name",
         ),
+        # Supply the unsupported CuTeDSL export without importing its optional
+        # dependencies. test_minimax_m3_ops.py exercises the package export.
+        ("patch/enhancement/models/minimax_m3_ops.py", "install"),
         (
             "patch/enhancement/triton_moe.py",
             "_install",

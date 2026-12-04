@@ -44,6 +44,7 @@ BOOL_DEFAULTS = {
     "USE_TRITON_INT8_QUANT": True,
     "ENABLE_FP8_TO_INT8": False,
     "STEP5_DSA_SCORES": False,
+    "STEP5_JOINT_PREPARE": False,
     "STEP5_DSA_SELECTOR_PPU": False,
     "STEP5_DSA_PREFILL_PPU": False,
     "STEP5_DSA_PREFILL_BATCH_ATTENTION": False,
@@ -90,6 +91,7 @@ def test_defaults_and_canonical_snapshot() -> None:
     expected["VLLM_GDN_DECODE_KERNEL"] = "auto"
     expected["VLLM_SAIL_FP8_LOAD_POLICY"] = None
     expected["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] = "flashinfer"
+    expected["VLLM_SAIL_STEP5_DSA_SCORE_DECODE"] = "v0"
     expected["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] = None
     # Hardware-dependent default: ON for M890 and later, opt-in on 810E.
     expected["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] = _deepgemm_hw_default()
@@ -102,7 +104,7 @@ def test_defaults_and_canonical_snapshot() -> None:
 def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch):
     name = "VLLM_SAIL_MEGA_MOE_MMA_TYPE"
     assert getattr(envs, name) == "fp8xfp4"
-    for mode in ("fp8xfp4", "bf16xfp4", "fp4xfp4"):
+    for mode in ("fp8xfp4", "bf16xfp4", "fp4xfp4", "int8xint8"):
         monkeypatch.setenv(name, f" {mode.upper()} ")
         assert getattr(envs, name) == mode
     monkeypatch.setenv(name, "unsupported")
@@ -131,6 +133,22 @@ def test_prefill_backend_lazy_choices_and_precedence(monkeypatch, prefix):
     monkeypatch.setenv(sail, "invalid")
     with pytest.raises(ValueError, match=sail):
         _ = getattr(envs, sail)
+
+
+def test_step5_decode_score_mode_supports_release_choices_and_alias(monkeypatch):
+    monkeypatch.setenv("VLLM_PPU_STEP5_DSA_SCORE_DECODE", "v1")
+    assert envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v1"
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v2")
+    assert envs.VLLM_PPU_STEP5_DSA_SCORE_DECODE == "v2"
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v0")
+    assert envs.VLLM_PPU_STEP5_DSA_SCORE_DECODE == "v0"
+
+
+def test_step5_prefill_resident_score_accepts_release_v1_alias(monkeypatch):
+    monkeypatch.setenv("VLLM_PPU_STEP5_DSA_SCORES", "v1")
+    assert envs.VLLM_SAIL_STEP5_DSA_SCORES is True
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "0")
+    assert envs.VLLM_PPU_STEP5_DSA_SCORES is False
 
 
 @pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])

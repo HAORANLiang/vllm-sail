@@ -45,10 +45,31 @@ MEGA_MOE_FORMATS = {
         256,
         128,
     ),
+    "int8xint8": MegaMoEFormat(
+        "int8_int8_mega_moe",
+        "transform_weights_for_mega_moe",
+        ("swiglu", "swiglu_oai", "situ"),
+        2048,
+        512,
+        256,
+    ),
 }
 
 
 MEGA_MOE_FP8_CHANNELWISE = "fp8_channelwise"
+MEGA_MOE_INT8_CHANNELWISE = "int8_channelwise"
+
+
+def mma_type_for_expert_dtype(expert_dtype: str) -> str:
+    """Select the 810E INT8 kernel or the configured MXFP4 kernel."""
+    from vllm_sail import envs as sail_envs
+
+    if expert_dtype == "int8":
+        return "int8xint8"
+    mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+    if mma_type == "int8xint8":
+        raise ValueError("VLLM_SAIL_MEGA_MOE_MMA_TYPE=int8xint8 requires INT8 experts.")
+    return mma_type
 
 
 def mega_moe_kernel_kwargs(mma_type, activation, fast_math):
@@ -159,12 +180,20 @@ def check_mega_moe_supported(
 
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
-    if not (
-        current_platform.is_ppu()
-        and current_platform.has_device_capability(89, device_id=device.index or 0)
-        and is_deep_gemm_supported()
-    ):
-        raise NotImplementedError("SAIL MegaMoE requires Zhenwu M890 and DeepGEMM.")
+    device_id = device.index or 0
+    device_name = "Zhenwu 810E" if mma_type == "int8xint8" else "Zhenwu M890"
+    if not (current_platform.is_ppu() and is_deep_gemm_supported()):
+        raise NotImplementedError(f"SAIL MegaMoE requires {device_name} and DeepGEMM.")
+    if mma_type == "int8xint8":
+        capability = current_platform.get_device_capability(device_id=device_id)
+        supported = capability is not None and (capability.major, capability.minor) == (
+            8,
+            0,
+        )
+    else:
+        supported = current_platform.has_device_capability(89, device_id=device_id)
+    if not supported:
+        raise NotImplementedError(f"SAIL MegaMoE requires {device_name} and DeepGEMM.")
     if mma_type is None:
         return
     fmt = MEGA_MOE_FORMATS[mma_type]

@@ -17,6 +17,18 @@ _META = dict(
     remove_when="GDN exposes platform backend registration for PLA prefill and recurrent kernels.",
 )
 
+_WARMUP_META = dict(
+    reason=(
+        "The PLA prefill backend allocates its full-batch staging buffers on the "
+        "first forward, after the profile run already sized the KV cache, so the "
+        "default T=64 single-sequence warmup never measures that peak."
+    ),
+    remove_when=(
+        "The PLA prefill backend sizes its buffers from the KV budget or upstream "
+        "profiles a full decode batch."
+    ),
+)
+
 
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
@@ -755,9 +767,40 @@ def forward_pla(
         output_final_state=output_final_state,
     )
     if final_state is not None:
-        # MRv2 scatter_states copies each [H, DV, DK] row as a flat span.
-        # Materialize the layout conversion before handing it to that consumer.
-        final_state = final_state.transpose(-1, -2).contiguous()
+        # MRv2 scatter_states copies each [H, DV, DK] row as a flat span;
+        # the layout transpose back to [N, H, DV, DK] must be materialized.
+        final_state_t = final_state.transpose(-1, -2)
+        # PPU MODIFICATION: begin
+        # Reuse the transposed staging buffer instead of allocating a fresh
+        # full-batch tensor on every decode step; only the copy writes.
+        # Every guard has to hold on the steady-state replay: the kernel has
+        # returned, so ``state`` is ours to write into only when it does not
+        # alias the caller's ``initial_state`` or the kernel output; the
+        # layouts must match; and graph capture must see a fresh allocation.
+        # PLA is selected only for ``head_k_dim == head_v_dim == 128``, so
+        # equal numel means equal shape.
+        # Stay inline: ``bind_body`` rebinds this body's ``__globals__`` to the
+        # upstream module, where patch-module helpers are not visible.
+        state_ptr = (
+            state.untyped_storage().data_ptr() if state is not None else None
+        )
+        if (
+            state is not None
+            and state.dtype == final_state_t.dtype
+            and state.is_contiguous()
+            and state.numel() == final_state_t.numel()
+            and state_ptr != final_state.untyped_storage().data_ptr()
+            and (
+                initial_state is None
+                or state_ptr != initial_state.untyped_storage().data_ptr()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            final_state = state.view(final_state_t.shape)
+            final_state.copy_(final_state_t)
+        else:
+            final_state = final_state_t.contiguous()
+        # PPU MODIFICATION: end
     if core_attn_out is not None:
         o_flat = o.reshape(-1)
         co_flat = core_attn_out.reshape(-1)
@@ -775,6 +818,237 @@ forward_pla = patch(
 )(
     bind_body(
         forward_pla,
+        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
+    )
+)
+
+
+def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
+    def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
+        """Warm up GDN prefill kernels during V1 profiling.
+
+        During V1 profile runs, ``_forward_core`` returns early because
+        ``attn_metadata`` is ``None``, so the autotuned kernels used by
+        ``chunk_gated_delta_rule`` (e.g. ``solve_tril``,
+        ``chunk_scaled_dot_kkt``) are never invoked.  After profiling,
+        vLLM allocates KV cache using most of the remaining GPU memory.
+        When the first real inference triggers the autotuner it OOMs
+        because there is not enough memory left for benchmarking.
+
+        This method runs minimal forward passes through
+        ``chunk_gated_delta_rule`` with small dummy tensors to force
+        autotuning while GPU memory is still plentiful.  The autotuner
+        results are cached globally, so only the first layer incurs
+        actual benchmarking cost.
+
+        All kernels including ``chunk_fwd_kernel_o`` now use a fixed
+        ``BT = chunk_size`` (64).  A single warmup pass with T = 64
+        is sufficient to populate the autotuner cache.
+
+        The decode path uses ``gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule``
+        which has fixed kernel parameters (no autotuning), so only the
+        prefill (chunked) path needs warming up.
+        """
+        if self._prefill_kernels_warmed_up:
+            return
+        self._prefill_kernels_warmed_up = True
+        if self._exports_checkpoints:
+            # Size the workspace while profiling; it is locked afterwards.
+            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+
+        device = qkv_or_qkvz.device
+        dtype = qkv_or_qkvz.dtype
+        num_k_heads = self.num_k_heads // self.tp_size
+        num_v_heads = self.num_v_heads // self.tp_size
+        _, state_dtype = self.get_state_dtype()
+
+        # PPU MODIFICATION: begin
+        # T = FLA_CHUNK_SIZE (64) is sufficient only for the non-PLA backends,
+        # whose kernels are keyed by BT = chunk_size. The PLA prefill allocates
+        # its full-batch staging buffers on the first forward, so profiling has
+        # to run the shape serving will use. One prompt spans decode_query_len
+        # + 1 tokens so the batch cannot be classified as uniform decode
+        # (model_runner.py:446-454), and the request count fills the scheduler
+        # token budget with room for speculative draft slots, mirroring
+        # `_cap_num_warmup_reqs` (vllm/v1/worker/gpu/warmup.py) and the
+        # uniform-decode cap `num_tokens // decode_query_len`
+        # (model_runner.py:911-914).
+        decode_query_len = self.vllm_config.uniform_decode_query_len
+        prompt_len = decode_query_len + 1
+        pla_sized = (
+            self.gdn_prefill_backend == "pla" and not pla_sized_warmup_done[0]
+        )
+        if pla_sized:
+            scheduler = self.vllm_config.scheduler_config
+            spec_config = self.vllm_config.speculative_config
+            num_draft_slots = (
+                spec_config.max_num_new_slots_for_drafting
+                if spec_config is not None
+                else 0
+            )
+            warmup_seqs = max(
+                1,
+                min(
+                    scheduler.max_num_seqs,
+                    scheduler.max_num_batched_tokens
+                    // (max(prompt_len, decode_query_len) + num_draft_slots),
+                ),
+            )
+            T = warmup_seqs * prompt_len
+        else:
+            warmup_seqs = 1
+            T = FLA_CHUNK_SIZE
+        # PPU MODIFICATION: end
+
+        # All kernels use BT = chunk_size, so a single pass with T = chunk_size
+        # is sufficient to populate every autotuner cache. Mirror the real
+        # prefill path here: build q/k/v/g/beta via fused_post_conv_prep and
+        # then run chunk_gated_delta_rule with in-kernel L2 norm disabled.
+        dummy_mixed_qkv = torch.randn(
+            T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
+        )
+        dummy_a = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        dummy_b = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        q, k, v, g, beta = fused_post_conv_prep(
+            conv_output=dummy_mixed_qkv,
+            a=dummy_a,
+            b=dummy_b,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=num_k_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=False,
+        )
+        q = q.unsqueeze(0)
+        k = k.unsqueeze(0)
+        v = v.unsqueeze(0)
+        g = g.unsqueeze(0)
+        beta = beta.unsqueeze(0)
+        # PPU MODIFICATION: begin
+        state = torch.zeros(
+            warmup_seqs,
+            num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            device=device,
+            dtype=state_dtype,
+        )
+        # PPU MODIFICATION: end
+        cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+        # PPU MODIFICATION: begin
+        if pla_sized:
+            # One segment per warmup prompt so every request sees prompt_len.
+            cu_seqlens = torch.arange(
+                0, T + 1, prompt_len, device=device, dtype=torch.int32
+            )
+        # PPU MODIFICATION: end
+
+        # CuteDSL kernels require metadata
+        chunk_indices = None
+        chunk_offsets = None
+        aiter_prefill_metadata = None
+        if self.gdn_prefill_backend == "cutedsl":
+            from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                prepare_metadata_cutedsl,
+            )
+
+            chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, T)
+        elif self.gdn_prefill_backend == "aiter_flydsl":
+            aiter_prefill_metadata = rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                [T],
+                cu_seqlens=cu_seqlens,
+            )
+
+        try:
+            self.chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                use_qk_l2norm_in_kernel=False,
+                aiter_prefill_metadata=aiter_prefill_metadata,
+            )
+            if self.gdn_prefill_backend == "flashinfer":
+                self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                pla_sized_warmup_done[0] = True
+            # PPU MODIFICATION: end
+        except Exception:
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                # The sized PLA peak has to enter the profiled budget;
+                # swallowing the failure would hand the same OOM to the first
+                # inference, after the KV cache is already allocated. The gate
+                # stays unset for the next process.
+                raise
+            # PPU MODIFICATION: end
+            logger.warning(
+                "GDN prefill kernel warmup (T=%d) failed for "
+                "layer %s. First inference may OOM due to "
+                "autotuner.",
+                T,
+                self.prefix,
+                exc_info=True,
+            )
+        else:
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                logger.info(
+                    "GDN PLA sized prefill warmup completed for layer %s "
+                    "(seqs=%d, prompt_len=%d, T=%d); the profiled peak now "
+                    "covers the PLA full-batch prefill buffers.",
+                    self.prefix,
+                    warmup_seqs,
+                    prompt_len,
+                    T,
+                )
+            # PPU MODIFICATION: end
+            logger.debug(
+                "GDN prefill kernel warmup (T=%d) completed for layer %s",
+                T,
+                self.prefix,
+            )
+        finally:
+            del (
+                dummy_mixed_qkv,
+                q,
+                k,
+                v,
+                dummy_a,
+                dummy_b,
+                g,
+                beta,
+                state,
+                cu_seqlens,
+                chunk_indices,
+                chunk_offsets,
+                aiter_prefill_metadata,
+            )
+
+        torch.accelerator.empty_cache()
+
+    return _warmup_prefill_kernels
+
+
+_warmup_prefill_kernels = _build_warmup_prefill_kernels([False])
+
+_warmup_prefill_kernels = patch(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "QwenGatedDeltaNetAttention._warmup_prefill_kernels",
+    allow_missing=True,
+    **_WARMUP_META,
+)(
+    bind_body(
+        _warmup_prefill_kernels,
         import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
     )
 )

@@ -9,6 +9,7 @@ from vllm_sail.patch.utils import patch
 
 _REASON = "SAIL MegaMoE needs PPU-specific expert kernels and scale layouts."
 _REMOVE_WHEN = "vLLM supports selecting an out-of-tree MegaMoE expert backend."
+_STEP5_MODULE = "vllm.models.step5.nvidia.mega_moe"
 _EXPERT_CONSUMERS = (
     "vllm.models.deepseek_v4.nvidia.model",
     "vllm.models.kimi_k3.nvidia.model",
@@ -52,4 +53,73 @@ def install() -> None:
                 reason=_REASON,
                 remove_when=_REMOVE_WHEN,
             )(PPUDeepGemmMegaMoEExperts)
+    _install_step5()
     _installed = True
+
+
+def _install_step5() -> None:
+    from copy import copy
+
+    import torch
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+    from vllm.models.step5.nvidia import mega_moe
+
+    from vllm_sail.models.step5.mega_moe import (
+        PPUStep5BF16MoERunner,
+        PPUStep5MegaMoEExperts,
+    )
+
+    original_experts = mega_moe.Step5MegaMoEExperts
+    original_layer = mega_moe.Step5MegaMoE
+
+    @patch(
+        _STEP5_MODULE,
+        "Step5MegaMoEExperts",
+        reason="Step5 MegaMoE needs SAIL's packed MXFP4 weights and kernels on PPU.",
+        remove_when=_REMOVE_WHEN,
+    )
+    def _step5_mega_moe_experts(vllm_config, **kwargs):
+        if isinstance(kwargs["quant_config"], Mxfp4Config):
+            return PPUStep5MegaMoEExperts(vllm_config, **kwargs)
+        return original_experts(vllm_config, **kwargs)
+
+    @patch(
+        _STEP5_MODULE,
+        "Step5MegaMoE",
+        reason="Step5 MXFP4 checkpoints may retain BF16 expert layers at the tail.",
+        remove_when="Step5 MegaMoE supports excluded BF16 layers in MXFP4 checkpoints.",
+    )
+    def _step5_mega_moe(*args, **kwargs):
+        quant = kwargs["quant_config"]
+        prefix = kwargs["prefix"]
+        if not isinstance(quant, Mxfp4Config) or not any(
+            is_layer_skipped(
+                prefix=candidate,
+                ignored_layers=quant.ignored_layers or [],
+                fused_mapping=quant.packed_modules_mapping,
+            )
+            for candidate in (prefix, f"{prefix}.routed_experts")
+        ):
+            return original_layer(*args, **kwargs)
+
+        # Keep excluded experts in BF16 and retain their checkpoint namespace.
+        vllm_config = args[0] if args else kwargs.pop("vllm_config")
+        fallback = copy(vllm_config)
+        fallback.kernel_config = copy(vllm_config.kernel_config)
+        fallback.kernel_config.moe_backend = "auto"
+        del kwargs["activation_clamp"]
+        sequence_parallel = kwargs.pop("sequence_parallel", False)
+        kwargs["is_sequence_parallel"] = False
+        kwargs["quant_config"] = None
+        with set_current_vllm_config(fallback):
+            return FusedMoEFactory(
+                **kwargs,
+                reduce_results=True,
+                router_logits_dtype=torch.float32,
+                runner_cls=PPUStep5BF16MoERunner,
+                runner_args={"sequence_parallel": sequence_parallel},
+                skip_padding=False,
+            )

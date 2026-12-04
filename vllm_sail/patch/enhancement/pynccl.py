@@ -6,6 +6,9 @@
 PPU's NCCL-compatible library may omit communicator memory suspension. Upstream
 already tolerates those missing symbols on ROCm; PPU needs the same loader
 policy. All other symbol requirements and the per-library caches stay upstream.
+
+PPU also gathers packed uint16 MXFP4 scales through the byte-only collectives
+because NCCL has no uint16 datatype.
 """
 
 from __future__ import annotations
@@ -131,3 +134,112 @@ def suspend(self):
             )
             return
     return _upstream_suspend(self)
+
+
+_GATHER_REASON = (
+    "PPU packs MXFP4 scales in uint16. NCCL gathers can move the same storage "
+    "as uint8 with twice the element count."
+)
+_GATHER_REMOVE_WHEN = (
+    "Upstream PyNccl supports gathering packed uint16 buffers on PPU."
+)
+
+
+def _with_communicator_globals(fn):
+    return bind_body(fn, _pynccl)
+
+
+@patch(
+    _COMMUNICATOR,
+    "PyNcclCommunicator.all_gather",
+    reason=_GATHER_REASON,
+    remove_when=_GATHER_REMOVE_WHEN,
+)
+@_with_communicator_globals
+def all_gather(
+    self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, stream=None
+):
+    if self.disabled:
+        return
+    # nccl communicator created on a specific device
+    # will only work on tensors on the same device
+    # otherwise it will cause "illegal memory access"
+    assert input_tensor.device == self.device, (
+        f"this nccl communicator is created to work on {self.device}, "
+        f"but the input tensor is on {input_tensor.device}"
+    )
+    if stream is None:
+        stream = current_stream()
+    # PPU MODIFICATION: begin
+    from vllm.platforms import current_platform
+
+    count = input_tensor.numel()
+    dtype = input_tensor.dtype
+    if dtype == torch.uint16 and current_platform.is_ppu():
+        count *= 2
+        dtype = torch.uint8
+    # PPU MODIFICATION: end
+    self.nccl.ncclAllGather(
+        buffer_type(input_tensor.data_ptr()),
+        buffer_type(output_tensor.data_ptr()),
+        # PPU MODIFICATION: begin
+        count,
+        ncclDataTypeEnum.from_torch(dtype),
+        # PPU MODIFICATION: end
+        self._comm_for(stream),
+        cudaStream_t(stream.cuda_stream),
+    )
+
+
+@patch(
+    _COMMUNICATOR,
+    "PyNcclCommunicator.all_gatherv",
+    reason=_GATHER_REASON,
+    remove_when=_GATHER_REMOVE_WHEN,
+)
+@_with_communicator_globals
+def all_gatherv(
+    self,
+    output_tensor: torch.Tensor,
+    input_tensor: torch.Tensor,
+    sizes: list[int],
+    stream=None,
+):
+    if self.disabled:
+        return
+    # nccl communicator created on a specific device
+    # will only work on tensors on the same device
+    # otherwise it will cause "illegal memory access"
+    assert input_tensor.device == self.device, (
+        f"this nccl communicator is created to work on {self.device}, "
+        f"but the input tensor is on {input_tensor.device}"
+    )
+    if stream is None:
+        stream = current_stream()
+    assert output_tensor.shape[0] == sum(sizes)
+    # PPU MODIFICATION: begin
+    from vllm.platforms import current_platform
+
+    dtype = input_tensor.dtype
+    count_multiplier = 1
+    if dtype == torch.uint16 and current_platform.is_ppu():
+        count_multiplier = 2
+        dtype = torch.uint8
+    # PPU MODIFICATION: end
+    split_offset = 0
+    self.nccl.ncclGroupStart()
+    for root, split_size in enumerate(sizes):
+        dst_slice = output_tensor[split_offset : split_offset + split_size]
+        self.nccl.ncclBroadcast(
+            buffer_type(input_tensor.data_ptr()),
+            buffer_type(dst_slice.data_ptr()),
+            # PPU MODIFICATION: begin
+            dst_slice.numel() * count_multiplier,
+            ncclDataTypeEnum.from_torch(dtype),
+            # PPU MODIFICATION: end
+            root,
+            self._comm_for(stream),
+            cudaStream_t(stream.cuda_stream),
+        )
+        split_offset += split_size
+    self.nccl.ncclGroupEnd()

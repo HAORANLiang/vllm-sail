@@ -165,9 +165,9 @@ def install():
     @functools.wraps(original_prepare)
     def prepare(self, query_shape, dtype, device, block_size, positions,
                 region_count, scale, *, contiguous_query=True, request_offsets=None, num_kv_groups=1):
-        # Accept only the planner's one-shot decision; a fallback replan must not pick
-        # native again.
-        if _NATIVE_PLAN.get() and not _REFERENCE.get() and request_offsets is None and num_kv_groups == 1:
+        # The 0.35 planner supplies request offsets even for single-group
+        # FlashInfer adapters. NativePrefill validates the same starts at bind.
+        if _NATIVE_PLAN.get() and not _REFERENCE.get() and contiguous_query and num_kv_groups == 1:
             reason = modern.candidate_reason(query_shape, dtype, device, block_size,
                                              region_count, scale)
             if reason is None:

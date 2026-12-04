@@ -184,6 +184,8 @@ def qkv_indexer_norm_rope(
     decode_ring=None,
     decode_z: torch.Tensor | None = None,
     decode_slots: torch.Tensor | None = None,
+    q_dtype: torch.dtype | None = None,
+    q_scale: float = 1.0,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -204,12 +206,19 @@ def qkv_indexer_norm_rope(
         main_k_scale,
         main_v_scale,
     ) = main_inputs
+    if q_dtype not in (None, main_qkv.dtype, torch.float8_e4m3fn):
+        raise ValueError("Q must use the input dtype or float8_e4m3fn")
+    fp8_query = q_dtype == torch.float8_e4m3fn
     fp8_cache = main_kc.dtype in (torch.uint8, torch.float8_e4m3fn)
     if fp8_cache:
         main_kc = main_kc.view(torch.float8_e4m3fn)
         main_vc = main_vc.view(torch.float8_e4m3fn)
     tokens, width = query.shape
-    main_q = main_qkv.new_empty((tokens, main_qh * 192))
+    main_q = torch.empty(
+        (tokens, main_qh * 192),
+        device=main_qkv.device,
+        dtype=main_qkv.dtype if q_dtype is None else q_dtype,
+    )
     main_k = main_qkv.new_empty((tokens, main_kh * 192))
     main_v = torch.empty_like(main_k)
     main_group = 4 if main_rotary > 128 else 8
@@ -306,6 +315,8 @@ def qkv_indexer_norm_rope(
             main_k_scale,
             main_v_scale,
             fp8_cache,
+            fp8_query,
+            q_scale,
             num_warps=4,
             enable_fp_fusion=False,
         )

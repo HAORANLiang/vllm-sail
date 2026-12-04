@@ -35,11 +35,12 @@ _MEGAMOE_MODE_APIS = {
     "fp4xfp4": ("fp4_fp4_mega_moe",),
     "fp8xfp4": ("fp8_fp4_mega_moe", "transform_weights_for_w4a8_mega_moe"),
     "bf16xfp4": ("bf16_fp4_mega_moe", "transform_weights_for_w4a16_mega_moe"),
+    "int8xint8": ("int8_int8_mega_moe", "transform_weights_for_mega_moe"),
 }
 
 
 @pytest.fixture
-def megamoe_patch(modules):
+def megamoe_patch(modules, monkeypatch):
     class NativeExperts:
         pass
 
@@ -68,6 +69,8 @@ def megamoe_patch(modules):
         bf16_mega_gate=native_gate,
     )
     modules(_MEGAMOE_IMPL_MODULE, PPUDeepGemmMegaMoEExperts=PPUExperts)
+    patch_module = load_patch(_MEGAMOE_PATCH)
+    monkeypatch.setattr(patch_module, "_install_step5", lambda: None)
     return SimpleNamespace(
         platform=platform,
         model=model,
@@ -78,7 +81,7 @@ def megamoe_patch(modules):
         native_gate=native_gate,
         original_init=MoE._init_mega_moe_experts,
         original_forward=MoE.forward,
-        patch=load_patch(_MEGAMOE_PATCH),
+        patch=patch_module,
     )
 
 
@@ -131,6 +134,67 @@ def test_megamoe_leaves_non_ppu_unmodified(megamoe_patch, monkeypatch):
     assert harness.model.DeepGemmMegaMoEExperts is harness.native
     assert harness.gate_provider.bf16_mega_gate is harness.native_gate
     assert harness.model.bf16_mega_gate is harness.native_gate
+
+
+def test_step5_megamoe_preserves_native_formats_and_excluded_bf16_layers(modules):
+    from contextlib import nullcontext
+
+    class Mxfp4Config:
+        packed_modules_mapping = {}
+        ignored_layers = ["layer.7.experts.routed_experts"]
+
+    modules("torch", float32="float32")
+    modules("vllm.config", set_current_vllm_config=lambda config: nullcontext())
+    modules(
+        "vllm.model_executor.layers.fused_moe",
+        FusedMoEFactory=lambda **kwargs: kwargs,
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.mxfp4",
+        Mxfp4Config=Mxfp4Config,
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        is_layer_skipped=lambda prefix, ignored_layers, fused_mapping: (
+            prefix in ignored_layers
+        ),
+    )
+    provider = modules(
+        "vllm.models.step5.nvidia.mega_moe",
+        Step5MegaMoEExperts=lambda config, **kwargs: "native experts",
+        Step5MegaMoE=lambda config, **kwargs: "native layer",
+    )
+    runner = object()
+    modules(
+        "vllm_sail.models.step5.mega_moe",
+        PPUStep5BF16MoERunner=runner,
+        PPUStep5MegaMoEExperts=lambda config, **kwargs: "mxfp4 experts",
+    )
+    load_patch(_MEGAMOE_PATCH)._install_step5()
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe")
+    )
+    assert (
+        provider.Step5MegaMoEExperts(config, quant_config=object()) == "native experts"
+    )
+    quant = Mxfp4Config()
+    assert provider.Step5MegaMoEExperts(config, quant_config=quant) == "mxfp4 experts"
+    assert (
+        provider.Step5MegaMoE(config, prefix="layer.6.experts", quant_config=quant)
+        == "native layer"
+    )
+    tail = provider.Step5MegaMoE(
+        config,
+        prefix="layer.7.experts",
+        quant_config=quant,
+        activation_clamp=7.0,
+        sequence_parallel=True,
+    )
+    assert tail["prefix"] == "layer.7.experts"
+    assert tail["quant_config"] is None
+    assert tail["runner_cls"] is runner
+    assert tail["runner_args"] == {"sequence_parallel": True}
+    assert config.kernel_config.moe_backend == "deep_gemm_mega_moe"
 
 
 def test_megamoe_inherits_native_expert_mapping_and_eplb_interfaces():
@@ -431,6 +495,8 @@ def test_megamoe_api_reports_all_missing_functions(
         ("fp4xfp4", 1, None, True),
         ("fp8xfp4", 1, None, True),
         ("bf16xfp4", 1, None, True),
+        ("int8xint8", 2048, 256, True),
+        ("int8xint8", 2048, 128, False),
     ],
 )
 def test_megamoe_geometry_matches_wheel_contract(
@@ -441,6 +507,7 @@ def test_megamoe_geometry_matches_wheel_contract(
         current_platform=SimpleNamespace(
             is_ppu=lambda: True,
             has_device_capability=lambda capability, device_id: capability == 89,
+            get_device_capability=lambda device_id: SimpleNamespace(major=8, minor=0),
         ),
     )
     modules("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: True)
@@ -482,14 +549,13 @@ def test_megamoe_unknown_geometry_still_checks_hardware_and_api(modules, missing
 def megamoe_platform_gate(modules):
     calls = []
     modules("vllm_sail.ops")
-    modules(
-        "vllm_sail.models.deepseek_v41.config",
-        normalize_expert_dtype=lambda config: None,
-    )
     envs = modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xfp4")
     modules(
         "vllm_sail.utils.deep_gemm_mega",
         check_mega_moe_supported=lambda *args: calls.append(args),
+        mma_type_for_expert_dtype=lambda dtype: (
+            "int8xint8" if dtype == "int8" else envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+        ),
     )
     modules(
         "torch",
@@ -537,6 +603,48 @@ def test_megamoe_platform_gate_rejects_declared_non_fp4_experts(megamoe_platform
     with pytest.raises(ValueError, match="requires MXFP4 experts"):
         gate(None, config)
     assert calls == []
+
+
+def test_platform_gate_selects_int8_only_for_the_deepseek_w8a8_contract(
+    megamoe_platform_gate,
+):
+    gate, config, _, calls = megamoe_platform_gate
+    hf = SimpleNamespace(
+        model_type="deepseek_v41",
+        hidden_size=2048,
+        moe_intermediate_size=256,
+        expert_dtype="int8",
+        quantization_config={
+            "expert_dtype": "int8",
+            "format": "int-quantized",
+            "config_groups": {
+                "experts": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "type": "int",
+                        "num_bits": 8,
+                        "strategy": "channel",
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "type": "int",
+                        "num_bits": 8,
+                        "strategy": "token",
+                        "symmetric": True,
+                        "dynamic": True,
+                    },
+                },
+            },
+        },
+    )
+    config.model_config.hf_config = config.model_config.hf_text_config = hf
+    config.quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors")
+    with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
+        gate(None, config)
+    config.parallel_config.enable_eplb = False
+    gate(None, config)
+    assert calls == [(("cuda", 0), 2048, 256, "int8xint8")]
 
 
 @pytest.mark.parametrize("expert_dtype", [None, "fp8", "fp4"])
@@ -626,6 +734,7 @@ def test_fp8_megamoe_buffer_matches_kernel_activation():
         ("fp4xfp4", "situ"),
         ("fp8xfp4", "situ"),
         ("bf16xfp4", "situ"),
+        ("int8xint8", "swiglu"),
     ],
 )
 def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
@@ -685,7 +794,8 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         assert buf_topk_idx is buffer.topk_idx
         assert buf_topk_weights is buffer.topk_weights
         assert num_tokens == tokens
-        assert group_size == (0 if mode == "fp8xfp8" else 32) and mma_type == mode
+        assert group_size == (0 if mode in ("fp8xfp8", "int8xint8") else 32)
+        assert mma_type == mode
         calls.append("dispatch")
 
     def kernel(y, first, second, symm, **kwargs):
@@ -726,6 +836,7 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         ),
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=False),
         "MEGA_MOE_FP8_CHANNELWISE": "fp8_channelwise",
+        "MEGA_MOE_INT8_CHANNELWISE": "int8_channelwise",
         "mega_moe_api": get_api,
     }
     forward = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.forward", ns)
@@ -736,7 +847,10 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         eplb_state=SimpleNamespace(logical_to_physical_map=None),
         get_symm_buffer=lambda: buffer,
         mma_type=mode,
-        weight_format="fp8_channelwise" if mode == "fp8xfp8" else "mxfp4",
+        weight_format={
+            "fp8xfp8": "fp8_channelwise",
+            "int8xint8": "int8_channelwise",
+        }.get(mode, "mxfp4"),
         mma_format=SimpleNamespace(
             kernel=kernel_name,
             transform=None if mode == "fp4xfp4" else "transform",

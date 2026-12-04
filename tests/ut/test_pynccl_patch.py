@@ -80,6 +80,15 @@ def runtime(monkeypatch, patch_utils_module):
             return name in self._funcs
 
     class Communicator:
+        def all_gather(self, output_tensor, input_tensor, stream=None):
+            raise AssertionError("unpatched gather")
+
+        def all_gatherv(self, output_tensor, input_tensor, sizes, stream=None):
+            raise AssertionError("unpatched variable gather")
+
+        def _comm_for(self, stream):
+            return f"comm-{stream.cuda_stream}"
+
         def suspend(self):
             delegated.append(self)
             self._suspended = True
@@ -99,12 +108,17 @@ def runtime(monkeypatch, patch_utils_module):
         PyNcclCommunicator=Communicator,
         NCCLLibrary=Library,
         logger=logger,
+        torch=types.SimpleNamespace(uint16="u16", uint8="u8"),
+        buffer_type=lambda pointer: pointer,
+        cudaStream_t=lambda stream: stream,
+        current_stream=lambda: types.SimpleNamespace(cuda_stream=7),
+        ncclDataTypeEnum=types.SimpleNamespace(from_torch=lambda dtype: dtype),
     )
     original_init, original_suspend = Library.__init__, Communicator.suspend
     load("_pynccl_patch", ROOT / "vllm_sail/patch/enhancement/pynccl.py")
     assert Library.__init__ is not original_init
     assert Communicator.suspend is not original_suspend
-    assert len(patch_utils_module.PATCH_REGISTRY) == 2
+    assert len(patch_utils_module.PATCH_REGISTRY) == 4
 
     def library(path="default.so", symbols=OPTIONAL):
         libraries[path] = types.SimpleNamespace(
@@ -147,6 +161,55 @@ def test_ppu_suspends_only_with_both_apis(runtime, symbols):
     assert bool(runtime.delegated) == (len(symbols) == 2)
     assert communicator._suspended == (len(symbols) == 2)
     assert bool(runtime.warnings) == (len(symbols) != 2)
+
+
+class _PackedTensor:
+    device = "cuda:0"
+
+    def __init__(self, dtype, size, ptr):
+        self.dtype, self.shape, self.ptr = dtype, (size,), ptr
+
+    def numel(self):
+        return self.shape[0]
+
+    def data_ptr(self):
+        return self.ptr
+
+    def __getitem__(self, indices):
+        return _PackedTensor(
+            self.dtype, indices.stop - indices.start, self.ptr + indices.start * 2
+        )
+
+
+@pytest.mark.parametrize(
+    ("backend", "dtype", "wire_dtype", "multiplier"),
+    [("ppu", "u16", "u8", 2), ("ppu", "bf16", "bf16", 1), ("cuda", "u16", "u16", 1)],
+)
+def test_gathers_keep_stream_communicator_and_scale_only_ppu_uint16(
+    runtime, backend, dtype, wire_dtype, multiplier
+):
+    runtime.platform.backend = backend
+    events = []
+    communicator = runtime.Communicator()
+    communicator.disabled = False
+    communicator.device = "cuda:0"
+    communicator.nccl = types.SimpleNamespace(
+        ncclAllGather=lambda *args: events.append(args),
+        ncclBroadcast=lambda *args: events.append(args),
+        ncclGroupStart=lambda: events.append("start"),
+        ncclGroupEnd=lambda: events.append("end"),
+    )
+    src = _PackedTensor(dtype, 3, 100)
+    dst = _PackedTensor(dtype, 8, 200)
+    communicator.all_gather(dst, src)
+    communicator.all_gatherv(dst, src, [3, 5], types.SimpleNamespace(cuda_stream=11))
+    assert events == [
+        (100, 200, 3 * multiplier, wire_dtype, "comm-7", 7),
+        "start",
+        (100, 200, 3 * multiplier, wire_dtype, 0, "comm-11", 11),
+        (100, 206, 5 * multiplier, wire_dtype, 1, "comm-11", 11),
+        "end",
+    ]
 
 
 def test_missing_required_symbol_and_library_load_errors_propagate(runtime):

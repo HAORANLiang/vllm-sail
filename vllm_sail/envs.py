@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
     VLLM_SAIL_STEP5_DSA_SCORES: bool = False
+    VLLM_SAIL_STEP5_DSA_SCORE_DECODE: str = "v0"
+    VLLM_SAIL_STEP5_JOINT_PREPARE: bool = False
     VLLM_SAIL_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_SAIL_STEP5_DSA_PREFILL_PPU: bool = False
     VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND: str = "flashinfer"
@@ -98,6 +100,8 @@ if TYPE_CHECKING:
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
     VLLM_PPU_STEP5_DSA_SCORES: bool = False
+    VLLM_PPU_STEP5_DSA_SCORE_DECODE: str = "v0"
+    VLLM_PPU_STEP5_JOINT_PREPARE: bool = False
     VLLM_PPU_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_PPU_STEP5_DSA_PREFILL_PPU: bool = False
     VLLM_PPU_STEP5_DSA_PREFILL_BACKEND: str = "flashinfer"
@@ -121,7 +125,7 @@ KPOOL_DECODE_LOGITS_BACKENDS = ("non_paged", "paged")
 #: Qwen4Exp QSA sparse-attention kernels. ``cuda`` is FA3's QSA path, which only
 #: exists on PPU builds carrying the ``qsa_allow_aiu`` argument.
 QSA_KERNELS = ("auto", "cuda", "triton")
-MEGA_MOE_MMA_TYPES = ("fp4xfp4", "fp8xfp4", "bf16xfp4")
+MEGA_MOE_MMA_TYPES = ("fp4xfp4", "fp8xfp4", "bf16xfp4", "int8xint8")
 STEP5_PREFILL_BACKENDS = ("flashinfer", "native")
 
 
@@ -139,9 +143,7 @@ def _read_env(name: str) -> tuple[str, str | None]:
     return name, None
 
 
-def _bool(
-    name: str, default: bool | Callable[[], bool]
-) -> Callable[[], bool]:
+def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
     """Read a boolean env var, falling back to aliases only when unset.
 
     ``default`` may be a zero-argument callable for hardware-dependent
@@ -178,6 +180,12 @@ def _default_on_m890_plus() -> Callable[[], bool]:
             return False
 
     return _get
+
+
+def _step5_resident_scores_enabled() -> bool:
+    _, raw = _read_env("VLLM_SAIL_STEP5_DSA_SCORES")
+    value = raw.strip().lower() if raw is not None else ""
+    return value == "v1" or value in _TRUTHY
 
 
 def _int(name: str, default: int) -> Callable[[], int]:
@@ -706,16 +714,34 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
     # Route the Step5 DSA indexer scoring kernel to the resident-block Triton
     # implementation in vllm_sail/models/step5/ops/. Read on every call. Off by
     # default: upstream's kernel stays the reference until validated per model.
-    _bool_spec(
-        "VLLM_SAIL_STEP5_DSA_SCORES",
+    EnvSpec(
+        name="VLLM_SAIL_STEP5_DSA_SCORES",
         section="Step-5 DSA",
+        kind="bool",
         default=False,
         description=(
             "Opt into the resident-block Triton indexer scoring kernel on "
-            "Zhenwu M890 (capability 8.9)."
+            "Zhenwu M890 (capability 8.9). The v0.34 spelling `v1` also enables "
+            "resident scoring."
+        ),
+        getter=_step5_resident_scores_enabled,
+    ),
+    _choice_spec(
+        "VLLM_SAIL_STEP5_DSA_SCORE_DECODE",
+        section="Step-5 DSA",
+        default="v0",
+        choices=("v0", "v1", "v2"),
+        description=(
+            "Select the Step-5 M890 direct decode scorer: baseline (`v0`), "
+            "resident (`v1`), or guarded MTP (`v2`)."
         ),
     ),
-    # per_row stays the default; the new selector is opt-in only.
+    _bool_spec(
+        "VLLM_SAIL_STEP5_JOINT_PREPARE",
+        section="Step-5 DSA",
+        default=False,
+        description="Use the tuned joint-prepare launch for Step-5 TP4 MTP on M890.",
+    ),
     _bool_spec(
         "VLLM_SAIL_STEP5_DSA_SELECTOR_PPU",
         section="Step-5 DSA",

@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise copied GDN backend routing without importing device libraries."""
+"""Exercise copied GDN backend routing without importing device libraries.
+
+The PPU PLA profiling section at the end also covers the two behaviours the
+profiling KV budget depends on: the sized prefill warmup of the first PLA
+layer, and the staging-buffer reuse in ``forward_pla``'s final-state copy.
+"""
 
 import ast
+import builtins
+import dis
 import inspect
+import itertools
 import sys
 from types import ModuleType
 from types import SimpleNamespace as NS
@@ -643,3 +651,529 @@ def test_sycl_backend_has_a_log_name():
     }
     function(PATCH, "_log_gdn_backend_decision", namespace)(config, "sycl", "sycl")
     assert messages[0][1:] == ("SYCL", "sycl", 128)
+
+
+# --- PPU PLA profiling: sized warmup peak and final-state staging reuse -------
+
+FLA_CHUNK_SIZE = 64
+
+
+class Recorder:
+    def __init__(self):
+        self.ptr = itertools.count(1)
+        self.copies = []
+        self.contiguous = []
+        self.log = []
+        self.capturing = False
+
+    def new_ptr(self):
+        return next(self.ptr)
+
+
+class Tensor:
+    def __init__(
+        self, shape, rec, dtype="float32", ptr=None, contig=True, transposed=False
+    ):
+        self.shape_ = tuple(shape)
+        self.dtype = dtype
+        self.rec = rec
+        self._ptr = rec.new_ptr() if ptr is None else ptr
+        self._contig = contig
+        self._transposed = transposed
+        self.device = "cuda"
+
+    @property
+    def shape(self):
+        return self.shape_
+
+    def numel(self):
+        total = 1
+        for dim in self.shape_:
+            total *= dim
+        return total
+
+    def untyped_storage(self):
+        return NS(data_ptr=lambda: self._ptr)
+
+    def is_contiguous(self):
+        return self._contig
+
+    def view(self, shape):
+        assert tuple(shape) == self.shape_, (shape, self.shape_)
+        return Tensor(shape, self.rec, self.dtype, self._ptr)
+
+    def copy_(self, src):
+        self.rec.copies.append((self._ptr, src._ptr, src.shape_, src._transposed))
+
+    def transpose(self, dim0, dim1):
+        assert (dim0, dim1) == (-1, -2), (dim0, dim1)
+        shape = list(self.shape_)
+        shape[-1], shape[-2] = shape[-2], shape[-1]
+        return Tensor(
+            shape,
+            self.rec,
+            self.dtype,
+            self._ptr,
+            contig=False,
+            transposed=not self._transposed,
+        )
+
+    def contiguous(self):
+        if self._contig:
+            return self
+        self.rec.contiguous.append(self.shape_)
+        return Tensor(self.shape_, self.rec, self.dtype)
+
+    def to(self, dtype, non_blocking=False):
+        if dtype == self.dtype:
+            return self
+        return Tensor(self.shape_, self.rec, dtype)
+
+    def squeeze(self, dim):
+        shape = list(self.shape_)
+        assert shape[dim] == 1, shape
+        del shape[dim]
+        return Tensor(shape, self.rec, self.dtype, self._ptr)
+
+    def unsqueeze(self, dim):
+        shape = list(self.shape_)
+        shape.insert(dim, 1)
+        return Tensor(shape, self.rec, self.dtype, self._ptr)
+
+    def reshape(self, *shape):
+        return Tensor(shape, self.rec, self.dtype, self._ptr)
+
+
+class Seq:
+    def __init__(self, values):
+        self.values = list(values)
+
+    def numel(self):
+        return len(self.values)
+
+
+class FakeTorch:
+    def __init__(self, rec):
+        self.rec = rec
+        self.float32 = "float32"
+        self.bfloat16 = "bfloat16"
+        self.int32 = "int32"
+        self.cuda = NS(is_current_stream_capturing=lambda: rec.capturing)
+        self.accelerator = NS(empty_cache=lambda: None)
+
+    def randn(self, *shape, device=None, dtype=None):
+        return Tensor(shape, self.rec, "float32")
+
+    def zeros(self, *shape, device=None, dtype=None):
+        return Tensor(shape, self.rec, str(dtype) if dtype else "float32")
+
+    def arange(self, start, end, step=1, device=None, dtype=None):
+        return Seq(range(start, end, step))
+
+    def tensor(self, values, device=None, dtype=None):
+        return Seq(values)
+
+
+class FakeLogger:
+    def __init__(self, rec):
+        self.rec = rec
+
+    def __getattr__(self, level):
+        def emit(template, *args, **kwargs):
+            self.rec.log.append((level, template % args if args else template))
+
+        return emit
+
+
+@pytest.fixture
+def rec():
+    return Recorder()
+
+
+@pytest.fixture
+def torch_stub(rec):
+    return FakeTorch(rec)
+
+
+def _load_forward(torch_stub, monkeypatch, make_final_state):
+    calls = []
+
+    def fake_pla(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=None,
+        initial_state=None,
+        cu_seqlens=None,
+        output_final_state=True,
+    ):
+        calls.append(NS(initial_state=initial_state))
+        return (
+            q,
+            v,
+            Tensor((8, 128), torch_stub.rec),
+            None,
+            make_final_state(torch_stub.rec, initial_state),
+        )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.attention.pla_prefill",
+        NS(get_sail_cuda_pla_prefill_fwd=lambda: fake_pla),
+    )
+    return function(PATCH, "forward_pla", {"torch": torch_stub}), calls
+
+
+def _run_forward(body, rec, initial_state, capturing=False):
+    rec.capturing = capturing
+    q = Tensor((1, 16, 16, 128), rec)
+    return body(
+        None,
+        q,
+        q,
+        q,
+        q,
+        q,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=Seq(range(0, 33, 2)),
+        use_qk_l2norm_in_kernel=False,
+        core_attn_out=None,
+    )
+
+
+def test_forward_pla_reuses_staging_buffer_for_the_transpose_copy(
+    rec, torch_stub, monkeypatch
+):
+    body, calls = _load_forward(
+        torch_stub, monkeypatch, lambda r, _state: Tensor((8, 16, 128, 128), r)
+    )
+    staging = Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(body, rec, staging)
+
+    state = calls[-1].initial_state
+    assert state.dtype == "float32"
+    assert len(rec.copies) == 1
+    dest_ptr, src_ptr, _src_shape, src_transposed = rec.copies[0]
+    assert dest_ptr == state._ptr
+    assert src_ptr != state._ptr
+    assert src_transposed is True
+    # Only the staging layout materialization allocates; the copy itself reuses.
+    assert rec.contiguous == [state.shape_]
+    assert final_state._ptr == state._ptr
+    assert final_state.is_contiguous()
+
+
+@pytest.mark.parametrize("trigger", ["cold_start", "graph_capture", "storage_overlap"])
+def test_forward_pla_falls_back_to_a_fresh_contiguous_copy(
+    rec, torch_stub, monkeypatch, trigger
+):
+    def make_final_state(_rec, state):
+        if trigger == "storage_overlap":
+            return state
+        return Tensor((8, 16, 128, 128), _rec)
+
+    body, _calls = _load_forward(torch_stub, monkeypatch, make_final_state)
+    initial_state = None if trigger == "cold_start" else Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(
+        body, rec, initial_state, capturing=trigger == "graph_capture"
+    )
+
+    assert rec.copies == []
+    expected = 1 if trigger == "cold_start" else 2
+    assert len(rec.contiguous) == expected, rec.contiguous
+    assert final_state.is_contiguous()
+
+
+def test_forward_pla_falls_back_when_the_output_dtype_differs(
+    rec, torch_stub, monkeypatch
+):
+    body, _calls = _load_forward(
+        torch_stub,
+        monkeypatch,
+        lambda r, _state: Tensor((8, 16, 128, 128), r, dtype="bfloat16"),
+    )
+    initial_state = Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(body, rec, initial_state)
+
+    assert rec.copies == []
+    # Staging materialization plus the fallback copy, as without reuse.
+    assert len(rec.contiguous) == 2
+    assert final_state.is_contiguous()
+
+
+def test_forward_pla_falls_back_when_the_output_numel_differs(
+    rec, torch_stub, monkeypatch
+):
+    body, _calls = _load_forward(
+        torch_stub,
+        monkeypatch,
+        lambda r, _state: Tensor((8, 16, 64, 128), r),
+    )
+    initial_state = Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(body, rec, initial_state)
+
+    assert rec.copies == []
+    assert len(rec.contiguous) == 2
+    assert final_state.is_contiguous()
+
+
+def _unresolved_globals(fn):
+    """Global names the bound code loads that its ``__globals__`` lacks."""
+
+    names = {
+        instr.argval
+        for instr in dis.get_instructions(fn)
+        if instr.opname in {"LOAD_GLOBAL", "LOAD_NAME"}
+    }
+    namespace = fn.__globals__
+    return {
+        name for name in names if name not in namespace and not hasattr(builtins, name)
+    }
+
+
+def test_bound_forward_pla_resolves_every_global_from_the_upstream_module(
+    torch_stub, monkeypatch
+):
+    """``bind_body`` swaps ``__globals__`` for the upstream module dict.
+
+    A helper left at patch-module level is invisible after binding and turns
+    the first PLA forward into a NameError, so the body must stay self
+    contained and only load names the upstream module provides.
+    """
+
+    from vllm_sail.patch.bodies import bind_body
+
+    body, _calls = _load_forward(
+        torch_stub, monkeypatch, lambda r, _state: Tensor((8, 16, 128, 128), r)
+    )
+    upstream = ModuleType("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
+    upstream.torch = torch_stub
+
+    bound = bind_body(body, upstream)
+
+    assert bound.__globals__ is upstream.__dict__
+    assert _unresolved_globals(bound) == set()
+
+
+def test_the_installed_patch_binds_forward_pla_to_the_real_upstream_module():
+    upstream = pytest.importorskip(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
+    )
+    gdn_module = pytest.importorskip("vllm_sail.patch.enhancement.attention.gdn")
+
+    bound = getattr(gdn_module, "forward_pla", None)
+    assert bound is not None, "the PLA body must stay importable for binding"
+    assert bound.__globals__ is upstream.__dict__
+    assert _unresolved_globals(bound) == set()
+
+
+def _load_warmup(rec, torch_stub, prep_rows):
+    def fake_prep(
+        conv_output,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        num_k_heads,
+        head_k_dim,
+        head_v_dim,
+        apply_l2norm=True,
+        output_g_exp=False,
+    ):
+        total = conv_output.shape[0]
+        prep_rows.append(total)
+        return (
+            Tensor((total, num_k_heads, head_k_dim), rec),
+            Tensor((total, num_k_heads, head_k_dim), rec),
+            Tensor((total, 16, head_v_dim), rec),
+            Tensor((total, 16), rec),
+            Tensor((total, 16), rec),
+        )
+
+    namespace = {
+        "torch": torch_stub,
+        "FLA_CHUNK_SIZE": FLA_CHUNK_SIZE,
+        "fused_post_conv_prep": fake_prep,
+        "logger": FakeLogger(rec),
+        "current_workspace_manager": lambda: NS(get_simultaneous=lambda spec: None),
+        "rocm_aiter_ops": NS(build_gdn_flydsl_prefill_metadata=lambda *a, **k: None),
+    }
+    return function(PATCH, "_build_warmup_prefill_kernels", namespace)
+
+
+class Layer:
+    def __init__(
+        self,
+        rec,
+        backend="pla",
+        max_num_seqs=1024,
+        max_num_batched_tokens=8192,
+        uniform_decode_query_len=1,
+        num_draft_slots=None,
+        fail=False,
+    ):
+        self.rec = rec
+        self.gdn_prefill_backend = backend
+        self._prefill_kernels_warmed_up = False
+        self._exports_checkpoints = False
+        self.num_k_heads = 16
+        self.num_v_heads = 16
+        self.tp_size = 1
+        self.head_k_dim = 128
+        self.head_v_dim = 128
+        self.A_log = Tensor((16,), rec)
+        self.dt_bias = Tensor((16,), rec)
+        self.prefix = "layers.0.gdn"
+        self.vllm_config = NS(
+            scheduler_config=NS(
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=max_num_batched_tokens,
+            ),
+            uniform_decode_query_len=uniform_decode_query_len,
+            speculative_config=(
+                None
+                if num_draft_slots is None
+                else NS(max_num_new_slots_for_drafting=num_draft_slots)
+            ),
+        )
+        self.fail = fail
+        self.warmup_calls = []
+
+    def get_state_dtype(self):
+        return Tensor((1,), self.rec), "float32"
+
+    def chunk_gated_delta_rule(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("simulated warmup failure")
+        self.warmup_calls.append(kwargs)
+
+    def _warmup_flashinfer_prefill_variants(self, *args):
+        self.rec.log.append(("debug", "flashinfer variants warmed"))
+
+
+def test_first_pla_warmup_replays_the_steady_state_batch_shape(rec, torch_stub):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    layer = Layer(rec)
+
+    warmup(layer, Tensor((2048, 96), rec), 0)
+
+    call = layer.warmup_calls[-1]
+    # No speculation: prompt_len = uniform_decode_query_len + 1 = 2, so
+    # max_num_seqs=1024 over an 8192-token budget fills the whole batch.
+    assert prep_rows == [2048]
+    assert call["initial_state"].shape == (1024, 16, 128, 128)
+    assert call["cu_seqlens"].values == list(range(0, 2049, 2))
+    assert call["use_qk_l2norm_in_kernel"] is False
+
+
+def test_sized_warmup_honours_the_batched_token_cap(rec, torch_stub):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    layer = Layer(rec, max_num_batched_tokens=1000)
+
+    warmup(layer, Tensor((1000, 96), rec), 0)
+
+    # min(1024, 1000 // max(2, 1)) = 500 sequences -> T = 1000.
+    assert prep_rows == [1000]
+    assert layer.warmup_calls[-1]["initial_state"].shape[0] == 500
+    assert layer.warmup_calls[-1]["cu_seqlens"].numel() == 501
+
+
+def test_sized_warmup_derives_a_longer_prompt_and_reserves_draft_slots(rec, torch_stub):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    # One speculative token: uniform_decode_query_len = 2, prompt_len = 3.
+    # Two draft slots per request: 1000 // (max(3, 2) + 2) = 200 sequences.
+    layer = Layer(
+        rec,
+        max_num_batched_tokens=1000,
+        uniform_decode_query_len=2,
+        num_draft_slots=2,
+    )
+
+    warmup(layer, Tensor((600, 96), rec), 0)
+
+    assert prep_rows == [600]
+    call = layer.warmup_calls[-1]
+    assert call["initial_state"].shape[0] == 200
+    assert call["cu_seqlens"].values == list(range(0, 601, 3))
+
+
+def test_sized_warmup_caps_at_max_num_seqs(rec, torch_stub):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    # 8192 // max(3, 2) = 2730 would exceed the 64 request slots.
+    layer = Layer(rec, max_num_seqs=64, uniform_decode_query_len=2)
+
+    warmup(layer, Tensor((192, 96), rec), 0)
+
+    assert prep_rows == [192]
+    assert layer.warmup_calls[-1]["initial_state"].shape[0] == 64
+    assert layer.warmup_calls[-1]["cu_seqlens"].numel() == 65
+
+
+def test_the_sized_warmup_runs_only_once_and_then_subsequent_layers_use_t64(
+    rec, torch_stub
+):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+
+    warmup(Layer(rec), Tensor((2048, 96), rec), 0)
+    warmup(Layer(rec), Tensor((64, 96), rec), 0)
+
+    assert prep_rows == [2048, FLA_CHUNK_SIZE]
+    infos = [text for level, text in rec.log if level == "info"]
+    assert len(infos) == 1
+    assert "seqs=1024, prompt_len=2, T=2048" in infos[0]
+
+
+def test_a_failed_pla_sized_warmup_propagates_and_leaves_the_gate_open(rec, torch_stub):
+    prep_rows = []
+    gate = [False]
+    warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)
+
+    # The sized PLA peak did not enter the profiled budget, so startup must
+    # stop instead of resurfacing the OOM at first inference.
+    with pytest.raises(RuntimeError, match="simulated warmup failure"):
+        warmup(Layer(rec, fail=True), Tensor((2048, 96), rec), 0)
+    assert gate == [False]
+    assert rec.log == []
+
+    # A later process starts from an unset gate and warms up normally.
+    retry = Layer(rec)
+    warmup(retry, Tensor((2048, 96), rec), 0)
+    assert gate == [True]
+    assert prep_rows == [2048, 2048]
+    assert retry.warmup_calls[-1]["initial_state"].shape[0] == 1024
+
+
+def test_a_failed_non_pla_warmup_warns_and_continues(rec, torch_stub):
+    prep_rows = []
+    gate = [False]
+    warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)
+
+    warmup(Layer(rec, backend="triton", fail=True), Tensor((64, 96), rec), 0)
+
+    assert gate == [False]
+    assert [level for level, _text in rec.log] == ["warning"]
+    assert "autotuner" in rec.log[0][1]
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+def test_non_pla_backends_never_enlarge_the_dummy(rec, torch_stub, backend):
+    prep_rows = []
+    gate = [False]
+    warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)
+    layer = Layer(rec, backend=backend)
+
+    warmup(layer, Tensor((FLA_CHUNK_SIZE, 96), rec), 0)
+
+    assert prep_rows == [FLA_CHUNK_SIZE]
+    assert layer.warmup_calls[-1]["initial_state"].shape[0] == 1
+    assert layer.warmup_calls[-1]["cu_seqlens"].values == [0, FLA_CHUNK_SIZE]
+    assert gate == [False]
+    assert not any(level == "info" for level, _text in rec.log)

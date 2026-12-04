@@ -26,6 +26,7 @@ from vllm_sail.patch.enhancement import deep_gemm_redirect  # noqa: F401
 from vllm_sail.patch.enhancement import fused_moe_ppu
 from vllm_sail.patch.enhancement import int8_quant  # noqa: F401
 from vllm_sail.patch.enhancement import kernel_warmup  # noqa: F401
+from vllm_sail.patch.enhancement import deep_gemm_int8_profiling_warmup
 from vllm_sail.patch.enhancement import mega_moe
 from vllm_sail.patch.enhancement import triton_warmup
 from vllm_sail.patch.enhancement import modular_kernel  # noqa: F401
@@ -47,6 +48,7 @@ cumem.install()
 from vllm_sail.patch.enhancement import linear_quant_target  # noqa: F401
 
 triton_warmup.install()
+deep_gemm_int8_profiling_warmup.install()
 fused_moe_ppu.install()
 mega_moe.install()
 mxfp4.install()

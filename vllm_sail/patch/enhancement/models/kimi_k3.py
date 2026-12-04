@@ -12,14 +12,6 @@ onto tier 1 when it is, and route both the tier-1 GEMM and
 ``KimiRoutedOutputTransform``'s residual epilogue through the layer. An
 unquantized up-projection keeps delegating to upstream unchanged.
 
-They also restore the missing tensor-parallel reduction on the eager MegaMoE
-path: ``KimiMoE.forward`` calls the shared expert directly there, and sequence
-parallelism -- the only reason the shared expert is replicated -- is disabled
-whenever pipeline parallelism is on, so nothing summed the TP-sharded
-shared-expert partial. ``KimiMoE.__init__`` records when that sum is owed and
-``KimiRoutedOutputTransform`` is where the shared output re-enters the residual
-stream, so the collective lives there.
-
 A default-on, opt-out MoE-local sequence-parallel path removes replicated
 routed-expert work when pipeline parallelism disables the model-level SP path.
 Only the MoE sees a TP token shard; its output is gathered before the
@@ -66,13 +58,10 @@ _upstream_moe_forward = KimiMoE.forward
     "vllm.models.kimi_k3.nvidia.model",
     "KimiMoE.__init__",
     reason=(
-        "KimiMoE.forward calls the shared expert directly on the eager MegaMoE "
-        "path, so no MoERunner tail all-reduces the TP-sharded shared-expert "
-        "partial. Also enable MoE-local SP when PP disables model-level SP; "
+        "Enable MoE-local SP when PP disables model-level SP; "
         "delegates to upstream elsewhere."
     ),
     remove_when=(
-        "the eager MegaMoE path reduces the shared-expert output itself and "
         "upstream provides MoE-local sequence sharding with pipeline parallelism."
     ),
 )
@@ -115,19 +104,6 @@ def moe_init(self, *args, **kwargs) -> None:
     if not is_ppu:
         return
     self._moe_sequence_parallel = use_moe_sequence_parallel
-    # PPU MODIFICATION: begin — sequence parallelism keeps the shared expert
-    # replicated (both projections are disable_tp), which is why the eager
-    # MegaMoE path needs no collective at all. It turns off whenever pipeline
-    # parallelism is enabled, and then the shared expert falls back to a
-    # TP-sharded down_proj whose partial output nobody sums: the routed branch
-    # is already complete after the kernel's combine, so the missing rows
-    # corrupt every following layer.
-    transform = self.routed_output_transform
-    if self.use_mega_moe and transform is not None:
-        transform._mega_shared_partial = (
-            self.tp_size > 1 and not self.use_sequence_parallel
-        )
-    # PPU MODIFICATION: end
 
 
 @patch(
@@ -278,13 +254,7 @@ def overlap_allreduce_tail(self, fused_output, shared_output, trunc_size):
     ),
 )
 def transform_forward(self, hidden_states, residual=None):
-    # PPU MODIFICATION: begin — sum the TP-sharded shared-expert partial before
-    # the up-projection epilogue folds the routed result into it. Only the eager
-    # MegaMoE path sets the flag (see ``KimiMoE.__init__``): it is the one caller
-    # whose shared output arrives unreduced and un-run through a MoERunner tail.
-    if residual is not None and getattr(self, "_mega_shared_partial", False):
-        residual = tensor_model_parallel_all_reduce(residual)
-    # PPU MODIFICATION: end
+    # Upstream's non-SP shared expert already reduces its TP output.
     if (
         residual is None
         or not current_platform.is_ppu()

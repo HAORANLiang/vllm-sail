@@ -259,20 +259,34 @@ class PPUPlatform(NvmlCudaPlatform):
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401
-        from vllm_sail.models.deepseek_v41.config import normalize_expert_dtype
+        from vllm_sail.models.deepseek_v41.config import (
+            normalize_expert_dtype,
+            uses_int8_w8a8,
+        )
+        from vllm_sail.renderers.qwen4exp_mode import select_qwen4exp_mode
 
         normalize_expert_dtype(vllm_config)
+
+        # Qwen4Exp checkpoints render chat through a native Python encoder when
+        # they ship no Jinja template; default them to the out-of-tree renderer.
+        select_qwen4exp_mode(vllm_config.model_config)
 
         if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
             import torch
 
-            from vllm_sail import envs as sail_envs
-            from vllm_sail.utils.deep_gemm_mega import check_mega_moe_supported
+            from vllm_sail.utils.deep_gemm_mega import (
+                check_mega_moe_supported,
+                mma_type_for_expert_dtype,
+            )
 
             config = vllm_config.model_config.hf_text_config
             device = torch.device("cuda", torch.cuda.current_device())
             quant_config = vllm_config.quant_config
-            if (
+            if uses_int8_w8a8(vllm_config):
+                if vllm_config.parallel_config.enable_eplb:
+                    raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
+                mma_type = mma_type_for_expert_dtype("int8")
+            elif (
                 getattr(config, "expert_dtype", None) in (None, "fp8")
                 and quant_config is not None
                 and quant_config.get_name() == "compressed-tensors"
@@ -286,7 +300,7 @@ class PPUPlatform(NvmlCudaPlatform):
                         "SAIL MegaMoE requires MXFP4 experts (expert_dtype=fp4) "
                         "or channelwise FP8 experts."
                     )
-                mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+                mma_type = mma_type_for_expert_dtype("fp4")
             check_mega_moe_supported(
                 device,
                 config.hidden_size,

@@ -66,7 +66,26 @@ def harness(modules, patch_utils_module):
             finally:
                 state.capturing = False
 
-    modules("torch", cuda=NS(is_current_stream_capturing=lambda: state.capturing))
+    state.spec_capture_events = []
+
+    class DFlashSpeculator:
+        def __init__(self, use_dspark):
+            self.device = "cuda:3"
+            self.vllm_config = NS(speculative_config=NS(use_dspark=lambda: use_dspark))
+
+        def capture(self):
+            state.spec_capture_events.append(("capture", self.device))
+            return "captured"
+
+    modules(
+        "torch",
+        cuda=NS(
+            is_current_stream_capturing=lambda: state.capturing,
+            synchronize=lambda device: state.spec_capture_events.append(
+                ("sync", device)
+            ),
+        ),
+    )
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: state.ppu))
     modules(
         "vllm.forward_context",
@@ -76,6 +95,11 @@ def harness(modules, patch_utils_module):
     )
     modules("vllm.models.deepseek_v4.attention", DeepseekV4Indexer=Indexer)
     modules("vllm.v1.worker.gpu.cudagraph_utils", CudaGraphManager=Manager)
+    modules(
+        "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
+        DFlashSpeculator=DFlashSpeculator,
+    )
+    state.speculator_cls = DFlashSpeculator
     relative = "vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py"
     load_patch(relative)
     return state, NS(capture=Manager().capture), run
@@ -116,3 +140,18 @@ def test_long_context_warmup_does_not_duplicate_projection(harness):
     state.max_seq_len = 8192
     runner.capture()
     assert state.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("ppu", "use_dspark", "should_sync"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_dspark_speculator_capture_synchronizes_device_before_warmup(
+    harness, ppu, use_dspark, should_sync
+):
+    state, _, _ = harness
+    state.ppu = ppu
+    speculator = state.speculator_cls(use_dspark)
+    assert speculator.capture() == "captured"
+    expected = [("sync", "cuda:3")] if should_sync else []
+    assert state.spec_capture_events == [*expected, ("capture", "cuda:3")]

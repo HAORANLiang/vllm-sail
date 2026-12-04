@@ -672,3 +672,107 @@ class ByteFP8Launch:
 
     def __getattr__(self, name):
         return getattr(self.upstream, name)
+
+
+class DirectScoresLaunch(ByteFP8Launch):
+    """Opt-in SM89 direct scoring for supported decode geometries."""
+
+    @staticmethod
+    def _mtp_eligible(args):
+        return (
+            args[29] == 4
+            and args[25] == 8
+            and args[26] == 128
+            and args[0].dtype in (torch.float8_e4m3fn, torch.uint8)
+            and args[2].dtype == torch.uint8
+            and args[28] == 1
+            and args[0].shape[0] // 4 in (8, 16)
+            and args[23] >= 8192
+        )
+
+    @staticmethod
+    def _eligible(grid, args):
+        if (
+            envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v0"
+            or not current_platform.is_ppu()
+        ):
+            return False
+        if len(args) != 30 or not isinstance(grid, tuple) or len(grid) != 2:
+            return False
+        if any(type(n) is not int or n <= 0 for n in grid):
+            return False
+        q, w, mean = args[:3]
+        if not all(isinstance(t, torch.Tensor) for t in (q, w, mean)):
+            return False
+        if not q.is_cuda or w.device != q.device or mean.device != q.device:
+            return False
+        if (q.dtype, w.dtype, mean.dtype) != (
+            torch.float8_e4m3fn,
+            torch.float32,
+            torch.uint8,
+        ):
+            return False
+        if q.ndim != 4 or q.shape[2:] != (8, 256):
+            return False
+        if w.shape != q.shape[:3] or mean.ndim != 3:
+            return False
+        if q.stride(3) != 1 or q.stride(2) != 256 or w.stride(2) != 1:
+            return False
+        if mean.stride(1) != 256 or mean.stride(2) != 1:
+            return False
+        if args[25:27] != (8, 128) or args[27] != grid[0]:
+            return False
+        if args[28] != q.shape[1] or grid[1] != q.shape[0] * q.shape[1]:
+            return False
+        if type(args[29]) is not int or args[29] <= 0 or q.shape[0] % args[29]:
+            return False
+        return tuple(torch.cuda.get_device_capability(q.device)) == (8, 9)
+
+    @staticmethod
+    def _tuned_eligible(args):
+        """Restrict the experimental launch tuning to the measured decode layout."""
+        q, w, mean = args[:3]
+        return (
+            q.shape == (64, 1, 8, 256)
+            and w.shape == (64, 1, 8)
+            and mean.shape == (64530, 8, 256)
+            and (q.stride(0), q.stride(1), w.stride(0), w.stride(1))
+            == (2048, 131072, 8, 512)
+            and mean.stride(0) == 1179648
+            and args[12:16] == (2048, 131072, 8, 512)
+            and args[16:18] == (16384, 16384)
+            and args[20:27] == (64530, 8, 1179648, 131072, 131072, 8, 128)
+            and args[28:30] == (1, 4)
+        )
+
+    @staticmethod
+    def _resident_kernel():
+        from vllm_sail.models.step5.ops.sparse_attention_opt import (
+            _direct_scores_resident,
+        )
+
+        return _direct_scores_resident
+
+    def __getitem__(self, grid):
+        baseline = super().__getitem__(grid)
+
+        def run(*args, **kwargs):
+            if not self._eligible(grid, args):
+                return baseline(*args, **kwargs)
+            guarded_mtp = envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v2"
+            if guarded_mtp and not self._mtp_eligible(args):
+                return baseline(*args, **kwargs)
+            converted = (args[0].view(torch.uint8), *args[1:])
+            if guarded_mtp:
+                return self._resident_kernel()[grid](
+                    *converted, **dict(kwargs, GUARD_MTP=True)
+                )
+
+            workers = grid[0]
+            if self._tuned_eligible(args):
+                workers = 3
+                converted = (*converted[:27], workers, *converted[28:])
+                kwargs = dict(kwargs, num_warps=4, num_stages=1, HOIST=True, SPLIT=True)
+            return self._resident_kernel()[(workers * grid[1],)](*converted, **kwargs)
+
+        return run

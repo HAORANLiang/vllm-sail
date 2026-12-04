@@ -19,13 +19,15 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-import vllm_sail.envs as sail_envs
+from vllm_sail.models.deepseek_v41.config import uses_int8_w8a8
 from vllm_sail.utils.deep_gemm_mega import (
     MEGA_MOE_FORMATS,
     MEGA_MOE_FP8_CHANNELWISE,
+    MEGA_MOE_INT8_CHANNELWISE,
     check_mega_moe_supported,
     mega_moe_api,
     mega_moe_kernel_kwargs,
+    mma_type_for_expert_dtype,
 )
 
 
@@ -53,14 +55,20 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         prefix="",
         l2_input_scale=None,
     ):
-        if weight_format == MEGA_MOE_FP8_CHANNELWISE:
+        if weight_format == MEGA_MOE_MXFP4 and uses_int8_w8a8(vllm_config):
+            if vllm_config.parallel_config.enable_eplb:
+                raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
+            weight_format = MEGA_MOE_INT8_CHANNELWISE
+        if weight_format == MEGA_MOE_INT8_CHANNELWISE:
+            self.mma_type = mma_type_for_expert_dtype("int8")
+        elif weight_format == MEGA_MOE_FP8_CHANNELWISE:
             self.mma_type = "fp8xfp8"
         elif weight_format == MEGA_MOE_MXFP4:
             config = getattr(vllm_config, "model_config", None)
             text_config = getattr(config, "hf_text_config", None)
             if getattr(text_config, "expert_dtype", "fp4") != "fp4":
                 raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4.")
-            self.mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+            self.mma_type = mma_type_for_expert_dtype("fp4")
         else:
             raise ValueError(
                 f"Unsupported SAIL MegaMoE weight format: {weight_format}."
@@ -229,6 +237,19 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
 
     def _register_weight(self, name, shape, spec):
         experts, n, k = shape
+        if self.weight_format == MEGA_MOE_INT8_CHANNELWISE:
+            for suffix, dims, dtype in (
+                ("weight", shape, torch.int8),
+                ("weight_scale", (experts, n), torch.float32),
+            ):
+                self.register_parameter(
+                    f"{name}_{suffix}",
+                    torch.nn.Parameter(
+                        torch.empty(dims, dtype=dtype), requires_grad=False
+                    ),
+                )
+            getattr(self, f"{name}_weight_scale").quant_method = "channel"
+            return
         if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
             for suffix, dims, dtype in (
                 ("weight", shape, torch.float8_e4m3fn),
@@ -270,7 +291,18 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"Unsupported expert shard id: {shard_id}")
-        if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
+        if self.weight_format == MEGA_MOE_INT8_CHANNELWISE:
+            if is_scale and src.dtype == torch.float32:
+                # Checkpoint channel scales may include a trailing unit axis.
+                src = src.flatten()
+            rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
+            expected = (rows, *dst.shape[1:])
+            if src.shape != expected or src.dtype != dst.dtype:
+                raise ValueError(
+                    f"Invalid INT8 {shard_id} tensor: {src.shape}, {src.dtype}; "
+                    f"expected {expected}, {dst.dtype}."
+                )
+        elif self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
             rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
             if src.shape != (rows, dst.shape[1]) or src.dtype != dst.dtype:
                 raise ValueError(
@@ -396,7 +428,8 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             mma_type=self.mma_type,
             **(
                 {"group_size": 0}
-                if self.weight_format == MEGA_MOE_FP8_CHANNELWISE
+                if self.weight_format
+                in (MEGA_MOE_FP8_CHANNELWISE, MEGA_MOE_INT8_CHANNELWISE)
                 else {}
             ),
         )

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from copy import copy
 
 import torch
 from vllm.models.deepseek_v4.nvidia.flashmla import (
@@ -17,6 +18,31 @@ from vllm_sail.models.deepseek_v4.flashmla import (
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _SELECTOR_TARGET = "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls"
+_MOE_INIT_TARGET = "vllm.models.deepseek_v4.nvidia.model.DeepseekV4MoE.__init__"
+
+
+@patch(
+    "vllm.models.deepseek_v4.nvidia.model",
+    "DeepseekV4MoE.__init__",
+    reason="Admit Zhenwu 810E W8A8 experts to the PPU INT8 MegaMoE backend.",
+    remove_when="vLLM delegates the routed weight-format admission to MegaMoE backends.",
+)
+def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
+    from vllm_sail.models.deepseek_v41.config import uses_int8_w8a8
+
+    original = getattr(_deepseek_v4_moe_init, PATCH_MARKER)[_MOE_INIT_TARGET]
+    if (
+        current_platform.is_ppu()
+        and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and uses_int8_w8a8(vllm_config)
+    ):
+        # Keep the real checkpoint metadata for weight loading. Upstream's
+        # inline constructor gate uses only this temporary config copy.
+        vllm_config = copy(vllm_config)
+        vllm_config.model_config = copy(vllm_config.model_config)
+        vllm_config.model_config.hf_config = copy(vllm_config.model_config.hf_config)
+        vllm_config.model_config.hf_config.expert_dtype = "fp4"
+    return original(self, vllm_config, *args, **kwargs)
 
 
 @patch(
