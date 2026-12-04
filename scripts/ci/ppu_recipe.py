@@ -68,7 +68,9 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
         "venv",
     }
 )
-POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
+POLICY_TIERS = frozenset(
+    {"fast_sanity", "model_sanity", "light_perf", "nightly", "release"}
+)
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
@@ -3720,6 +3722,11 @@ def _resolve_recipe_from_doc(
         context=f"{recipe_label}.variants.{eff_variant}",
     )
 
+    if tier == "light_perf":
+        eff_cache = "disabled"
+        eff_dummy = True
+        eff_layers = None
+
     ordered: list[tuple[str, str | None, bool]] = []
     server_env: dict[str, str] = {}
 
@@ -3866,6 +3873,10 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
+    if tier == "light_perf" and (
+        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+    ):
+        raise ValidationError("The light_perf prefill policy requires a TP recipe")
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -4887,6 +4898,41 @@ def _validate_stage_cache_rules(
                 )
 
 
+def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
+    fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
+    _check_keys(
+        groups,
+        allowed={"prefill"},
+        required={"prefill"},
+        context=context,
+    )
+    names = set()
+    for group, raw in groups.items():
+        label = f"{context}.groups.{group}"
+        config = _check_keys(
+            raw,
+            allowed=fields,
+            required=fields,
+            context=label,
+        )
+        for key in config.keys() - {"cases"}:
+            if type(config[key]) is not int or config[key] < 1:
+                raise ValidationError(f"{label}.{key} must be a positive integer")
+        cases = _check_str_list(config["cases"], context=f"{label}.cases")
+        if not cases:
+            raise ValidationError(f"{label}.cases must not be empty")
+        for case in cases:
+            name, sep, shape = case.partition("=")
+            if (
+                not re.fullmatch(r"[a-z0-9_]{1,64}", name)
+                or not sep
+                or not shape
+                or name in names
+            ):
+                raise ValidationError(f"{label}: expected unique NAME=SHAPE cases")
+            names.add(name)
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -4997,6 +5043,25 @@ def validate_policy_structure(
                 f"{context}.replaces_legacy_cases requires tiers.model_sanity"
             )
     if tiers:
+        if "light_perf" in tiers:
+            light_perf_context = f"{context}.tiers.light_perf"
+            light_perf = _check_keys(
+                tiers["light_perf"],
+                allowed={"groups"},
+                required={"groups"},
+                context=light_perf_context,
+            )
+            if recipe_path is None:
+                raise ValidationError(f"{light_perf_context} requires a recipe")
+            _validate_light_perf_groups(
+                light_perf["groups"], context=light_perf_context
+            )
+            resolve_recipe(
+                recipe_path,
+                tier="light_perf",
+                variant=policy_variant,
+                hardware=policy["hardware"],
+            )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -6455,7 +6520,9 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resolve", help="Resolve a recipe into argv/env/digest")
     res.add_argument("--recipe", type=Path, required=True)
     res.add_argument("--policy", type=Path, default=None)
-    res.add_argument("--tier", choices=["fast_sanity", "model_sanity"], default=None)
+    res.add_argument(
+        "--tier", choices=["fast_sanity", "model_sanity", "light_perf"], default=None
+    )
     res.add_argument("--variant", default=None)
     res.add_argument("--hardware", default=None)
     res.add_argument("--preset", default=None)
