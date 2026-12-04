@@ -2,15 +2,34 @@
 
 # PPU Recipe CI Matrix
 
-This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,
-and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.
+This document uses the GitHub Actions selector with `tests/ppu/recipes/`,
+`tests/ppu/policy/models/`, `tests/e2e/models/_golden/`, and `scripts/ci/ppu_e2e_models.json`.
 For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md](AUTHORING.md).
+
+## CI Coverage Summary
+
+Each combination is a recipe, hardware, variant, and preset.
+
+- **PR core** is the default `fast_sanity` selection for a general code PR (`pr_default: true`). PRs that change only Recipe, policy, golden, or probe files select the affected policies.
+- **PR on-change** (`pr_default: false`) is selected when its Recipe, policy, golden, probe, model code, or applicable shared DP/EP code changes. Explicit selection or `ready-run-all-tests` can also include it.
+- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.
+- **Static only** counts combinations with catalog validation only.
+
+These counts describe configured Recipe CI. Legacy accuracy cases appear below.
+
+| Hardware | Defined | PR core | PR on-change | Nightly with golden | Hard-gated | Static only |
+| --- | --- | --- | --- | --- | --- | --- |
+| Zhenwu 810E | 32 | 0 | 0 | 0 | 0 (0.0%) | 32 |
+| Zhenwu M890 | 84 | 11 | 11 | 13 | 14 (16.7%) | 62 |
+| Total | 116 | 11 | 11 | 13 | 14 (12.1%) | 94 |
+
+For Zhenwu M890, **11 PR core + 13 Nightly with golden − 10 in both = 14 hard-gated** out of 84 (16.7%).
+The 11 PR on-change combinations include **3 with a hard gate** (3 via Nightly) and **8 with conditional PR coverage only**.
 
 ## Configuration Resolution Rules
 
 - **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).
 - **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.
-- **PR default tiering in `fast_sanity`**: Policies with `tiers.fast_sanity.pr_default: true` (default, labeled `PR core`) run on general code PRs; derived policies with `pr_default: false` (`PR on-change`) wake up when their recipe/policy/golden/probe or model-specific code changes, when explicitly requested, or when `ready-run-all-tests` is set. Recipe/policy/golden/probe-only PRs prune unrelated models and run only the affected policies.
 - **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.
 - **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.
 - **Regenerate / verify**:

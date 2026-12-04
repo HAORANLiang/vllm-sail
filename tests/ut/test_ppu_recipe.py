@@ -8427,7 +8427,61 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
-    assert "PR default tiering in `fast_sanity`" in rendered
+    assert "**PR core** is the default `fast_sanity` selection" in rendered
+    assert "**PR on-change** (`pr_default: false`)" in rendered
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
+
+
+def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
+    catalog = {
+        ("a.yaml", "default", "zhenwu_m890", None): {
+            "fast_sanity",
+            "PR core",
+            "model_sanity",
+            "nightly_golden",
+        },
+        ("a.yaml", "default", "zhenwu_m890", "decode"): {"fast_sanity", "PR on-change"},
+        ("a.yaml", "default", "zhenwu_m890", "prefill"): {
+            "fast_sanity",
+            "PR on-change",
+            "model_sanity",
+            "nightly_golden",
+        },
+        ("b.yaml", "default", "zhenwu_m890", None): {"model_sanity"},
+        ("c.yaml", "default", "zhenwu_810e", None): set(),
+    }
+
+    assert ppu_recipe._render_ci_coverage_summary(catalog)[2:] == [
+        "| Zhenwu 810E | 1 | 0 | 0 | 0 | 0 (0.0%) | 1 |",
+        "| Zhenwu M890 | 4 | 1 | 2 | 2 | 2 (50.0%) | 0 |",
+        "| Total | 5 | 1 | 2 | 2 | 2 (40.0%) | 1 |",
+        "",
+        "For Zhenwu M890, **1 PR core + 2 Nightly with golden − 1 in both = 2 hard-gated** out of 4 (50.0%).",
+        "The 2 PR on-change combinations include **1 with a hard gate** (1 via Nightly) and **1 with conditional PR coverage only**.",
+    ]
+
+
+def test_model_sanity_coverage_requires_committed_accuracy_golden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e.models import _accuracy_gate as accuracy
+
+    monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
+    policy = {
+        "accuracy_gate": {"method": "golden_band"},
+        "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
+    }
+    resolved = {"golden_model_key": "sample"}
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
+    golden_dir.mkdir(parents=True)
+    (golden_dir / accuracy.pending_golden_filename("sample", "890p")).touch()
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
+    assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+    policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)

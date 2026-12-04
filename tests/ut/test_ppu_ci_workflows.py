@@ -4410,7 +4410,16 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     # Smoke-execute the workflow step shell block against a synthetic git repo with legacy-only change.
     repo = tmp_path / "repo"
     (repo / "scripts/ci").mkdir(parents=True)
-    (repo / "tests/e2e/models").mkdir(parents=True)
+    shutil.copytree(
+        ROOT / "tests/e2e/models/_golden", repo / "tests/e2e/models/_golden"
+    )
+    for path in (
+        "tests/__init__.py",
+        "tests/e2e/models/__init__.py",
+        "tests/e2e/models/_accuracy_gate.py",
+        "tests/e2e/models/_offline_runner.py",
+    ):
+        shutil.copy2(ROOT / path, repo / path)
     shutil.copytree(ROOT / "tests/ppu", repo / "tests/ppu")
     shutil.copy2(ROOT / "scripts/ci/ppu_recipe.py", repo / "scripts/ci/ppu_recipe.py")
     shutil.copy2(
