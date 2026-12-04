@@ -203,25 +203,35 @@ def _should_use_bf16_linear(
     n: int = 64,
     k: int = 16,
     misaligned: bool = False,
+    dtype: str = "bf16",
+    contiguous: bool = True,
+    env_unset: bool = False,
 ) -> bool:
-    if bf16_env:
-        monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
-    else:
+    """Run the real gate for one operand pair.
+
+    ``bf16_env`` sets the switch to ``1``/``0``; ``env_unset`` leaves it unset so
+    the host's hardware default decides.
+    """
+    if env_unset:
         monkeypatch.delenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", raising=False)
         monkeypatch.delenv("VLLM_PPU_DENSE_BF16_DEEPGEMM", raising=False)
+    elif bf16_env:
+        monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
+    else:
+        monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "0")
     platform = platform_double(chip)
     x_ptr = 0x1008 if misaligned else 0x1000  # 0x1008 % 16 != 0
     weight_ptr = 0x2008 if misaligned else 0x2000
     x = types.SimpleNamespace(
-        dtype="bf16",
-        is_contiguous=lambda: True,
+        dtype=dtype,
+        is_contiguous=lambda: contiguous,
         data_ptr=lambda: x_ptr,
     )
     weight = types.SimpleNamespace(
-        dtype="bf16",
+        dtype=dtype,
         dim=lambda: 2,
         shape=(n, k),
-        is_contiguous=lambda: True,
+        is_contiguous=lambda: contiguous,
         data_ptr=lambda: weight_ptr,
     )
     fn = extract(
@@ -343,7 +353,9 @@ def test_bf16_dense_env_opts_in_on_both_chips(monkeypatch, chip) -> None:
     """
     # Env unset: the result is whatever the host's hardware default is.
     assert (
-        _should_use_bf16_linear(monkeypatch, chip, bf16_env=False, bias=False)
+        _should_use_bf16_linear(
+            monkeypatch, chip, bf16_env=False, env_unset=True, bias=False
+        )
         is _host_deepgemm_hw_default()
     )
     # An explicit ``=1`` opts in on both chips (N=64 is even, accepted
@@ -395,4 +407,60 @@ def test_bf16_dense_810e_n_rule(monkeypatch, n, k, misaligned, expected) -> None
             misaligned=misaligned,
         )
         is expected
+    )
+
+
+# ===========================================================================
+# Kimi-K3 DSA packed projections: the raw-weight caller of the BF16 dense gate.
+# ===========================================================================
+# `KimiK3DSAAttention.pack_projections` concatenates
+# [fused_qkv_a_proj 2112 | indexer.wkv_index 160] -> 2272x7168 and
+# [q_b_proj 2304 (12 heads x 192 at TP8) | indexer.wq_index 4096 (32 x 128)]
+# -> 6400x1536, and `_fused_attention` multiplies both through
+# `low_latency_linear` as bare weights: no linear layer, no bias. The vllm-sail
+# patch routes that helper through the same gate, so both shapes must be admitted
+# on both chips (even N) and follow VLLM_SAIL_DENSE_BF16_DEEPGEMM like the layers.
+_DSA_PACKED_SHAPES = [(2272, 7168), (6400, 1536)]
+
+
+@pytest.mark.parametrize("n,k", _DSA_PACKED_SHAPES)
+@pytest.mark.parametrize("chip", CHIPS)
+def test_kimi_k3_dsa_packed_weights_follow_the_bf16_dense_switch(
+    monkeypatch, chip, n, k
+) -> None:
+    """Admitted when on, refused when explicitly off, host default when unset."""
+    shape = {"n": n, "k": k}
+    assert (
+        _should_use_bf16_linear(monkeypatch, chip, bf16_env=True, bias=False, **shape)
+        is True
+    )
+    assert (
+        _should_use_bf16_linear(monkeypatch, chip, bf16_env=False, bias=False, **shape)
+        is False
+    )
+    assert (
+        _should_use_bf16_linear(
+            monkeypatch, chip, bf16_env=False, env_unset=True, bias=False, **shape
+        )
+        is _host_deepgemm_hw_default()
+    )
+
+
+@pytest.mark.parametrize("n,k", _DSA_PACKED_SHAPES)
+@pytest.mark.parametrize(
+    "operand", [{"dtype": "fp8"}, {"contiguous": False}]
+)
+def test_kimi_k3_dsa_packed_weights_reject_unsupported_operands(
+    monkeypatch, n, k, operand
+) -> None:
+    """pack_projections only packs UnquantizedLinearMethod BF16 weights.
+
+    Anything the gate rejects keeps upstream behaviour (try_low_latency_gemm,
+    then F.linear) instead of failing inside the JIT kernel.
+    """
+    assert (
+        _should_use_bf16_linear(
+            monkeypatch, "890p", bf16_env=True, bias=False, n=n, k=k, **operand
+        )
+        is False
     )

@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional PPU 1.5 BF16 dense DeepGEMM selection with a compile-safe op."""
+"""Optional PPU 1.5 BF16 dense DeepGEMM selection with a compile-safe op.
+
+Two entry points reach the same gate and the same custom op, both under
+``VLLM_SAIL_DENSE_BF16_DEEPGEMM``: the linear layers' ``dispatch_unquantized_gemm``
+and Kimi-K3's raw-weight ``low_latency_linear``.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ import sys
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers import utils as _utils
+from vllm.models.kimi_k3.nvidia import low_latency_gemm as _low_latency_gemm
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -17,6 +23,18 @@ logger = init_logger(__name__)
 _META = dict(
     reason="PPU BF16 dense DeepGEMM needs a platform dispatch hook and fake implementation.",
     remove_when="Unquantized dense GEMM supports backend registration.",
+)
+_LOW_LATENCY_META = dict(
+    reason=(
+        "Kimi-K3 DSA multiplies its packed raw BF16 weights through "
+        "low_latency_linear, which bypasses dispatch_unquantized_gemm and has "
+        "no measured table for PPU (SM90/100/103/107 only), so it fell back "
+        "to acblas; route eligible shapes to DeepGEMM like the layer path."
+    ),
+    remove_when=(
+        "low_latency_linear routes unquantized BF16 through "
+        "dispatch_unquantized_gemm or another platform GEMM hook."
+    ),
 )
 
 
@@ -81,3 +99,41 @@ for _name in _CONSUMERS:
         and getattr(_consumer, "dispatch_unquantized_gemm", None) is _original
     ):
         patch(_name, "dispatch_unquantized_gemm", **_META)(dispatch_unquantized_gemm)
+
+
+# Kimi-K3 DSA packs `[q_a | kv_a | k_pe | wk | weights_proj]` and
+# `[q_b | wq_index]` into raw BF16 weights and multiplies them through this
+# helper instead of the linear layers, so the dispatch above never sees them.
+# On PPU upstream's try_low_latency_gemm returns None (no table for sm8.9) and
+# the call degrades to F.linear (acblas). Both matrices are contiguous BF16
+# without bias, i.e. exactly what should_use_deepgemm_for_bf16_linear admits;
+# everything it rejects keeps upstream behaviour.
+_original_low_latency_linear = _low_latency_gemm.low_latency_linear
+
+
+@patch(_low_latency_gemm.__name__, "low_latency_linear", **_LOW_LATENCY_META)
+def low_latency_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # PPU NOTE: same switch and gate as ppu_unquantized_gemm; the gate is
+    # compile-safe, so the dense-MLA multi-stream path traces as before.
+    from vllm_sail.utils.deep_gemm import should_use_deepgemm_for_bf16_linear
+
+    if should_use_deepgemm_for_bf16_linear(x, weight):
+        return torch.ops.vllm.ppu_bf16_deepgemm_linear(x, weight, None)
+    return _original_low_latency_linear(x, weight)
+
+
+# `from ... import low_latency_linear` binds the name at import time: a consumer
+# module loaded before this one keeps the original unless rebound here. Later
+# imports resolve the patched name from the provider module.
+_LOW_LATENCY_CONSUMERS = [
+    "vllm.models.kimi_k3.nvidia.dsa",
+    "vllm.models.kimi_k3.nvidia.mla",
+]
+for _name in _LOW_LATENCY_CONSUMERS:
+    _consumer = sys.modules.get(_name)
+    if (
+        _consumer is not None
+        and getattr(_consumer, "low_latency_linear", None)
+        is _original_low_latency_linear
+    ):
+        patch(_name, "low_latency_linear", **_LOW_LATENCY_META)(low_latency_linear)

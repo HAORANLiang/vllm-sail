@@ -23,6 +23,7 @@ import importlib.util
 import pathlib
 import py_compile
 import sys
+import types
 from enum import Enum
 from types import SimpleNamespace as NS
 
@@ -87,6 +88,44 @@ def _patch_module_files() -> list[pathlib.Path]:
     )
 
 
+def _patch_module_files_in_package_order() -> list[pathlib.Path]:
+    """The models/ files in the order their package applies them.
+
+    The package imports ``deepseek_v41_int8`` before ``deepseek_v4`` on purpose
+    (see the comment there): V4.1's ``common.ops`` re-exports V4's indexer query
+    quantizer, so the V4.1 patch must capture that alias before the V4 patch
+    replaces it. Loading alphabetically breaks the ordering and trips the
+    double-patch guard. Files the package does not import itself (loaded by
+    the parent enhancement package) follow in sorted order.
+    """
+    tree = ast.parse((MODELS_PATCH_DIR / "__init__.py").read_text())
+    ordered = [
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "vllm_sail.patch.enhancement.models"
+        for alias in node.names
+    ]
+    on_disk = _patch_module_files()
+    by_name = {path.stem: path for path in on_disk}
+    unknown = sorted(set(ordered) - set(by_name))
+    assert not unknown, f"models/__init__.py imports unknown modules {unknown}"
+    return [by_name[name] for name in ordered] + [
+        path for path in on_disk if path.stem not in ordered
+    ]
+
+
+def _namespace_package(name: str, directory: pathlib.Path):
+    """A package module with only ``__path__``: its ``__init__`` never runs."""
+    package = types.ModuleType(name)
+    package.__path__ = [str(directory)]
+    package.__package__ = name
+    package.__spec__ = importlib.util.spec_from_loader(
+        name, loader=None, is_package=True
+    )
+    return package
+
+
 def _patch_calls(tree: ast.AST) -> list[ast.Call]:
     calls = []
     for node in ast.walk(tree):
@@ -144,6 +183,21 @@ def test_all_expected_patch_modules_exist() -> None:
         "files, the Marlin gate, the Kimi K3 latent-MoE tail and the Qwen4Exp QSA "
         "FA3 dispatch; a missing or extra module means that inventory drifted."
     )
+
+
+def test_package_order_keeps_v41_int8_ahead_of_the_v4_patch() -> None:
+    """The isolated-load order mirrors models/__init__.py, not the alphabet.
+
+    V4.1's ``common.ops`` re-exports V4's indexer query quantizer, so the
+    V4.1 INT8 patch must capture that alias before the V4 patch replaces it.
+    Alphabetical loading (``deepseek_v4`` < ``deepseek_v41_int8``) trips the
+    double-patch guard in ``installed_model_patches``.
+    """
+    paths = _patch_module_files_in_package_order()
+    names = [path.stem for path in paths]
+    assert set(names) == {path.stem for path in _patch_module_files()}
+    assert len(names) == len(set(names))
+    assert names.index("deepseek_v41_int8") < names.index("deepseek_v4")
 
 
 def test_patch_modules_compile_on_bare_cpu() -> None:
@@ -281,6 +335,8 @@ def installed_model_patches():
     # patches, and loading in isolation keeps this fixture independent of
     # unrelated patch failures. (The former clean-upstream forward_ppu
     # collision that also motivated this is fixed in the patch framework.)
+    # Loading follows the package's own import order: some modules must
+    # capture an upstream alias before another patch replaces it.
     import uuid
 
     from vllm_sail.patch.utils import PATCH_REGISTRY
@@ -295,7 +351,17 @@ def installed_model_patches():
 
     registry_before = len(PATCH_REGISTRY)
     loaded = []
-    for path in _patch_module_files():
+    # An isolated module may import a sibling enhancement submodule (e.g.
+    # kimi_k3_dsa_indexer imports vllm_sail.patch.enhancement.dsa_indexer_gate).
+    # Without a parent in sys.modules that import executes the package
+    # __init__, i.e. the whole patch chain, over the patches loaded here.
+    # Stand-in packages with only __path__ resolve the one file instead.
+    for parent, directory in (
+        ("vllm_sail.patch.enhancement", MODELS_PATCH_DIR.parent),
+        ("vllm_sail.patch.enhancement.models", MODELS_PATCH_DIR),
+    ):
+        sys.modules.setdefault(parent, _namespace_package(parent, directory))
+    for path in _patch_module_files_in_package_order():
         name = f"vllm_sail_model_patch_test_{path.stem}_{uuid.uuid4().hex[:8]}"
         spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
@@ -654,6 +720,59 @@ def test_kimi_k3_megamoe_uses_already_reduced_shared_residual() -> None:
     transform = NS(norm=None, up_proj=UpProj(), _mega_shared_partial=True)
     assert transform_forward(transform, "routed", residual) is residual
     assert added == ["routed"]
+
+
+_LOW_LATENCY_TARGET = "vllm.models.kimi_k3.nvidia.low_latency_gemm.low_latency_linear"
+
+
+@pytest.mark.requires_runtime
+def test_kimi_k3_low_latency_linear_patch_reaches_by_name_importers(
+    installed_model_patches,
+) -> None:
+    """The DSA/MLA raw-weight GEMMs go through the patched entry, not upstream.
+
+    Both consumers bind ``low_latency_linear`` by name at import, so the patch
+    has to land on the provider module *and* be recorded for every by-name
+    importer; consumers imported after the plugin (the serving case) resolve the
+    patched name from the provider.
+    """
+    import torch
+
+    from vllm.models.kimi_k3.nvidia import dsa, low_latency_gemm, mla
+    from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY, original_of
+
+    # Load the patch module in isolation, like the fixture does for models/:
+    # importing it through the enhancement package would re-run the whole chain
+    # over patches the fixture already installed and trip the double-patch
+    # guard. Publishing it under its real name keeps a later full-chain import
+    # from executing it twice.
+    dense = sys.modules.get("vllm_sail.patch.enhancement.dense")
+    if dense is None:
+        dense = load_patch("vllm_sail/patch/enhancement/dense.py")
+        sys.modules["vllm_sail.patch.enhancement.dense"] = dense
+
+    installed = low_latency_gemm.low_latency_linear
+    assert installed is dense.low_latency_linear
+    assert getattr(installed, PATCH_MARKER, None) is not None
+    original = original_of(installed, _LOW_LATENCY_TARGET)
+    assert original.__module__ == "vllm.models.kimi_k3.nvidia.low_latency_gemm"
+    assert dsa.low_latency_linear is installed
+    assert mla.low_latency_linear is installed
+
+    targets = {record.target for record in PATCH_REGISTRY}
+    assert {
+        _LOW_LATENCY_TARGET,
+        "vllm.models.kimi_k3.nvidia.dsa.low_latency_linear",
+        "vllm.models.kimi_k3.nvidia.mla.low_latency_linear",
+    } <= targets
+
+    # Ineligible operands keep upstream behaviour end to end. FP32 is rejected by
+    # the gate on every host, so this never reaches the DeepGEMM op.
+    x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    weight = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    torch.testing.assert_close(
+        installed(x, weight), torch.nn.functional.linear(x, weight)
+    )
 
 
 @pytest.mark.requires_runtime
