@@ -203,10 +203,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert ppu["needs"] == "validate"
     assert ppu["uses"] == "./.github/workflows/ppu-build-and-test.yaml"
     assert ppu["permissions"] == {"contents": "read", "actions": "read"}
-    assert ppu["secrets"] == {
-        "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
-        "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
-    }
+    assert "secrets" not in ppu
     assert ppu["with"] == {
         "pr_head_sha": "${{ inputs.head_sha }}",
         "skip_ppu": "${{ needs.validate.outputs.skip_ppu == 'true' }}",
@@ -266,27 +263,8 @@ def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name
     config = workflow(name)
     assert config["cache-mode"] == "none"
     assert config["permissions"] == {"contents": "read", "actions": "read"}
-    for job_name, job in config["jobs"].items():
-        if job_name == "build" and name in {
-            "ppu-build-and-test.yaml",
-            "perf-regression.yaml",
-        }:
-            # Only the hosted container initializer receives the two named secrets.
-            assert job["uses"] == "./.github/workflows/_ppu-build.yaml"
-            secret_names = (
-                ("ci_registry_username", "ci_registry_token")
-                if name == "ppu-build-and-test.yaml"
-                else ("RELEASE_USERNAME", "RELEASE_TOKEN")
-            )
-            assert job["secrets"] == dict(
-                zip(
-                    ("ci_registry_username", "ci_registry_token"),
-                    ("${{ secrets." + secret + " }}" for secret in secret_names),
-                    strict=True,
-                )
-            )
-        else:
-            assert "secrets" not in job
+    for job in config["jobs"].values():
+        assert "secrets" not in job
         assert all(value != "write" for value in job.get("permissions", {}).values())
         for step in checkouts(job) if "steps" in job else []:
             assert step["with"]["persist-credentials"] is False
@@ -781,19 +759,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         call["outputs"]["ready_epoch"]["value"]
         == "${{ jobs.build.outputs.ready_epoch }}"
     )
-    assert set(config["jobs"]) == {"resolve-image", "build"}
-    resolve_image = config["jobs"]["resolve-image"]
-    assert resolve_image["runs-on"] == "ubuntu-latest"
-    assert resolve_image["outputs"] == {
-        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
-        "allow_registry_credentials": (
-            "${{ steps.images.outputs.allow_registry_credentials }}"
-        ),
-    }
-    assert all(
-        step.get("if") == "github.event_name != 'pull_request'"
-        for step in resolve_image["steps"]
-    )
+    assert set(config["jobs"]) == {"build"}
     build = config["jobs"]["build"]
     # The controller identifies successful wheel builds by the leaf job name on retry.
     assert build["name"] == "PPU wheel build"
@@ -806,7 +772,6 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         "tag": "${{ steps.source.outputs.tag }}",
     }
     assert "if" not in build
-    assert build["needs"] == "resolve-image"
     image_id = next(
         step for step in build["steps"] if step.get("id") == "build-image-id"
     )

@@ -116,12 +116,6 @@ def main(argv=None) -> int:
         help="Append runtime_image=<ref> to a GITHUB_OUTPUT file",
     )
     parser.add_argument(
-        "--build-image-override",
-        type=str,
-        default=None,
-        help="Exact case-sensitive build_image override to authorize registry credentials",
-    )
-    parser.add_argument(
         "--github-env",
         type=Path,
         default=None,
@@ -138,11 +132,6 @@ def main(argv=None) -> int:
     runtime_image = str(config["runtime_image"])
     if args.github_output is not None:
         _append_kv(args.github_output, "runtime_image", runtime_image)
-        if args.build_image_override is not None:
-            allow_creds = (
-                "true" if args.build_image_override in ("", runtime_image) else "false"
-            )
-            _append_kv(args.github_output, "allow_registry_credentials", allow_creds)
     if args.github_env is not None:
         _append_kv(args.github_env, "PPU_CI_RUNTIME_IMAGE", runtime_image)
     if args.print_runtime_image:

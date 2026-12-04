@@ -428,6 +428,10 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "download.t-head.cn/docker_release/pytorch@sha256:"
         "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
     )
+    wheel_build_image = (
+        "download.t-head.cn/docker_release/pytorch@sha256:"
+        "d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b"
+    )
     image = str(ppu_ci_images.load_ci_images()["runtime_image"])
     for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
         assert image not in wf_path.read_text(), (
@@ -441,54 +445,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     assert inputs["build_image"]["default"] == ops_build_image
     assert inputs["ops_image"]["required"] is True
     assert "default" not in inputs["ops_image"]
-    resolve_job = workflow["jobs"]["resolve-image"]
-    assert "if" not in resolve_job
-    assert resolve_job["outputs"] == {
-        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
-        "allow_registry_credentials": (
-            "${{ steps.images.outputs.allow_registry_credentials }}"
-        ),
-    }
-    assert resolve_job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
-    assert resolve_job["steps"][0]["with"]["persist-credentials"] is False
-    assert all(
-        step.get("if") == "github.event_name != 'pull_request'"
-        for step in resolve_job["steps"]
-    )
-    load_step = next(
-        step for step in resolve_job["steps"] if step.get("id") == "images"
-    )
-    assert load_step["env"] == {"BUILD_IMAGE_OVERRIDE": "${{ inputs.build_image }}"}
-    assert '--build-image-override "$BUILD_IMAGE_OVERRIDE"' in load_step["run"]
     build = workflow["jobs"]["build"]
-    assert build["needs"] == "resolve-image"
-    resolved_ref = "needs.resolve-image.outputs.runtime_image"
-    creds_ref = "needs.resolve-image.outputs.allow_registry_credentials == 'true'"
-    build_image = build["container"]["image"]
-    assert "inputs.build_image ||" in build_image
-    assert (
-        f"(github.event_name == 'pull_request' && '{ops_build_image}')" in build_image
-    )
-    assert f"|| {resolved_ref}" in build_image
+    build_image = f"${{{{ inputs.build_image || '{wheel_build_image}' }}}}"
+    assert build["container"] == {"image": build_image}
     assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
-    for field, secret in (
-        ("username", "ci_registry_username"),
-        ("password", "ci_registry_token"),
-    ):
-        credentials = build["container"]["credentials"][field]
-        assert "github.repository == 'vllm-project/vllm-sail'" in credentials
-        assert (
-            "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
-            in credentials
-        )
-        assert creds_ref in credentials
-        assert (
-            f"(inputs.build_image == '' || ({resolved_ref} != '' && inputs.build_image == {resolved_ref}))"
-            in credentials
-        )
-        assert f"&& secrets.{secret} || ''" in credentials
-    assert "ci_registry_" not in str(build["env"])
-    assert "ci_registry_" not in str(build["steps"])
+    assert "secrets" not in workflow[True]["workflow_call"]
     build_step = next(
         step for step in build["steps"] if step["name"] == "Build or repackage wheels"
     )
@@ -496,7 +457,7 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     assert (
         build_step["env"]["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
     )
-    trusted_callers = {
+    wheel_callers = {
         "ppu-pr-ci.yaml": "ppu",
         "ppu-accuracy-nightly.yaml": "build",
         "ppu-pr-nightly.yaml": "build",
@@ -504,12 +465,9 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "nightly-wheels.yaml": "build",
         "perf-regression.yaml": "build",
     }
-    for name, job_name in trusted_callers.items():
+    for name, job_name in wheel_callers.items():
         jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
-        assert jobs[job_name]["secrets"] == {
-            "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
-            "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
-        }
+        assert "secrets" not in jobs[job_name]
     trusted_checkout_workflows = {
         "_ppu-recipe-model-sanity.yaml",
         "ppu-accuracy-nightly.yaml",
@@ -573,10 +531,8 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     assert len(bare_metal_leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
-    assert pipeline["jobs"]["build"]["secrets"] == {
-        "ci_registry_username": "${{ secrets.ci_registry_username }}",
-        "ci_registry_token": "${{ secrets.ci_registry_token }}",
-    }
+    assert "secrets" not in pipeline[True]["workflow_call"]
+    assert "secrets" not in pipeline["jobs"]["build"]
     preview = yaml.safe_load((WORKFLOW.parent / "kernel-perf-label.yaml").read_text())
     build_job = next(
         job
@@ -628,53 +584,13 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         [
             "--github-output",
             str(out_file),
-            "--build-image-override",
-            "",
             "--github-env",
             str(env_file),
         ]
     )
     assert rc == 0
-    assert out_file.read_text() == (
-        f"runtime_image={checked_in_ref}\nallow_registry_credentials=true\n"
-    )
+    assert out_file.read_text() == f"runtime_image={checked_in_ref}\n"
     assert env_file.read_text() == f"PPU_CI_RUNTIME_IMAGE={checked_in_ref}\n"
-
-    exact_out = tmp_path / "github_output_exact"
-    assert (
-        ppu_ci_images.main(
-            [
-                "--github-output",
-                str(exact_out),
-                "--build-image-override",
-                checked_in_ref,
-            ]
-        )
-        == 0
-    )
-    assert "allow_registry_credentials=true\n" in exact_out.read_text()
-
-    case_test_repo = "registry.example/team/vllm"
-    case_test_config = tmp_path / "case_sensitive_image.json"
-    case_test_config.write_text(
-        json.dumps({"schema": 1, "runtime_image": f"{case_test_repo}:release"}),
-        encoding="utf-8",
-    )
-    mismatch_out = tmp_path / "github_output_case_mismatch"
-    assert (
-        ppu_ci_images.main(
-            [
-                "--config",
-                str(case_test_config),
-                "--github-output",
-                str(mismatch_out),
-                "--build-image-override",
-                f"{case_test_repo}:Release",
-            ]
-        )
-        == 0
-    )
-    assert "allow_registry_credentials=false\n" in mismatch_out.read_text()
 
     valid_refs = [
         checked_in_ref,
