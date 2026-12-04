@@ -511,9 +511,14 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "if" not in set_image
             assert set_image["id"] == "runtime-image"
             assert set_image["uses"] == "actions/github-script@v7"
+            assert (
+                set_image["env"]["DEFAULT_BRANCH"]
+                == "${{ github.event.repository.default_branch }}"
+            )
             assert set_image["with"]["retries"] == 3
             script_body = set_image["with"]["script"]
             assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "process.env.DEFAULT_BRANCH" in script_body
             assert "default_branch" in script_body
             assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
             assert "core.setOutput('image', image);" in script_body
@@ -655,7 +660,7 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             "const context = {\n"
             "  eventName,\n"
             "  sha,\n"
-            "  payload: { repository: { default_branch: 'main' } },\n"
+            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : { repository: { default_branch: 'main' } },\n"
             "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
             "};\n"
             "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
@@ -729,6 +734,47 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             check=False,
         )
         assert bad_sha_proc.returncode != 0
+
+        valid_payload_b64 = base64.b64encode(
+            json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode("utf-8")
+        ).decode("ascii")
+        base_env = {k: v for k, v in os.environ.items() if k != "DEFAULT_BRANCH"}
+        empty_payload_ok = subprocess.run(
+            [node, str(harness)],
+            env={
+                **base_env,
+                "PAYLOAD_B64": valid_payload_b64,
+                "CTX_SHA": "not-checked-for-pr",
+                "CTX_EVENT": "pull_request",
+                "CTX_EMPTY_PAYLOAD": "1",
+                "DEFAULT_BRANCH": "main",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert empty_payload_ok.returncode == 0, empty_payload_ok.stderr
+        assert (
+            empty_payload_ok.stdout.strip()
+            == f"PPU_CI_RUNTIME_IMAGE={valid_refs[0]}|image={valid_refs[0]}"
+        )
+
+        empty_payload_missing_branch = subprocess.run(
+            [node, str(harness)],
+            env={
+                **base_env,
+                "PAYLOAD_B64": valid_payload_b64,
+                "CTX_SHA": "not-checked-for-pr",
+                "CTX_EVENT": "pull_request",
+                "CTX_EMPTY_PAYLOAD": "1",
+                "DEFAULT_BRANCH": "",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert empty_payload_missing_branch.returncode != 0
+        assert "default_branch" in empty_payload_missing_branch.stderr
 
 
 def test_ppu_ci_images_python36_host_compat():

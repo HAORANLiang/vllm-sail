@@ -133,6 +133,11 @@ Set an operator-managed cleanup policy based on the baseline comparison window
 and available space; remove expired run attempts and abandoned staging directories
 only when no writer is active.
 
+For K8s pin UT failures, mount the same private results storage and set
+`PPU_CI_PRIVATE_RESULTS_ROOT` inside the Actions job container. Failed
+attempts retain available worker and cluster logs under
+`vllm-sail/<run_id>-<attempt>/pin_ut/main-verified/` in that root.
+
 The console, job summary, and downloadable summary report the recipe outcome,
 retention status (`retained`, `not_configured`, or `failed`), and an allowlisted
 recipe failure reason. For example, `server_readiness_timeout` means the server

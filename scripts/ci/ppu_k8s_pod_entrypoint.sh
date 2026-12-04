@@ -117,28 +117,34 @@ cuda_state="${_dev_state}"
 cuda_canon="${_dev_canon}"
 cuda_count="${_dev_count}"
 
-resolved_devices=""
+local_ordinals="0"
+for ((idx = 1; idx < PPU_CI_DEVICE_COUNT; idx++)); do
+    local_ordinals+=",${idx}"
+done
+
 resolved_count=0
 if [[ "${nvidia_state}" == "list" && "${cuda_state}" == "list" ]]; then
-    if [[ "${nvidia_canon}" != "${cuda_canon}" ]]; then
+    if [[ "${nvidia_count}" -ne "${PPU_CI_DEVICE_COUNT}" ]]; then
+        printf 'Assigned visible device count (%s) does not match PPU_CI_DEVICE_COUNT (%s)\n' \
+            "${nvidia_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+        exit 2
+    fi
+    if [[ "${nvidia_canon}" != "${cuda_canon}" && "${cuda_canon}" != "${local_ordinals}" ]]; then
         echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
         exit 2
     fi
-    resolved_devices="${nvidia_canon}"
     resolved_count="${nvidia_count}"
 elif [[ "${nvidia_state}" == "list" ]]; then
     if [[ "${cuda_state}" == "disabled" ]]; then
         echo "Conflicting visible device assignments: CUDA_VISIBLE_DEVICES disables devices assigned by NVIDIA_VISIBLE_DEVICES" >&2
         exit 2
     fi
-    resolved_devices="${nvidia_canon}"
     resolved_count="${nvidia_count}"
 elif [[ "${cuda_state}" == "list" ]]; then
     if [[ "${nvidia_state}" == "disabled" ]]; then
         echo "Conflicting visible device assignments: NVIDIA_VISIBLE_DEVICES disables devices assigned by CUDA_VISIBLE_DEVICES" >&2
         exit 2
     fi
-    resolved_devices="${cuda_canon}"
     resolved_count="${cuda_count}"
 else
     echo "No visible PPU devices assigned in NVIDIA_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES" >&2
@@ -317,8 +323,91 @@ for commit in "${verified_vllm_commit}" "${expected_vllm_commit}" "${expected_sa
     }
 done
 
-# Propagate validated K8s PPU device allocation to CUDA_VISIBLE_DEVICES while disabling container-toolkit wildcard mounts.
-export CUDA_VISIBLE_DEVICES="${resolved_devices}"
+_probe_torch_device_count() {
+    local cuda_override=${1-}
+    local py_bin="" cand="" out=""
+    local -a env_cmd=(env -u CUDA_VISIBLE_DEVICES)
+    if [[ -n "${cuda_override}" ]]; then
+        env_cmd=(env "CUDA_VISIBLE_DEVICES=${cuda_override}" NVIDIA_VISIBLE_DEVICES=void)
+    fi
+    for cand in python python3; do
+        py_bin="$(command -v "${cand}" 2>/dev/null || true)"
+        [[ -n "${py_bin}" ]] || continue
+        out="$(
+            cd /tmp && "${env_cmd[@]}" "${py_bin}" -I -B -c 'import torch; print(int(torch.cuda.device_count()))' 2>/dev/null || true
+        )"
+        if [[ "${out}" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "${out}"
+            return 0
+        fi
+    done
+    printf 'unavailable\n'
+}
+
+unmasked_count="$(_probe_torch_device_count)"
+resolved_cuda=""
+if [[ "${unmasked_count}" =~ ^[0-9]+$ ]]; then
+    if (( unmasked_count < PPU_CI_DEVICE_COUNT )); then
+        printf 'Container exposes %s PPU device(s), expected at least %s\n' \
+            "${unmasked_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+        exit 2
+    elif (( unmasked_count == PPU_CI_DEVICE_COUNT )); then
+        # Isolated non-privileged K8s pods only mount the allocated cards,
+        # so PyTorch/CUDA enumerates them as 0..K-1 rather than host indices.
+        if [[ "${cuda_state}" == "list" ]]; then
+            if [[ "${cuda_canon}" == "${local_ordinals}" ]]; then
+                resolved_cuda="${local_ordinals}"
+            else
+                probe_count="$(_probe_torch_device_count "${cuda_canon}")"
+                if [[ "${probe_count}" =~ ^[0-9]+$ && "${probe_count}" -eq "${PPU_CI_DEVICE_COUNT}" ]]; then
+                    resolved_cuda="${cuda_canon}"
+                elif [[ "${nvidia_state}" == "list" && "${cuda_canon}" != "${nvidia_canon}" ]]; then
+                    echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
+                    exit 2
+                else
+                    printf 'CUDA_VISIBLE_DEVICES=%s exposes %s PPU device(s), expected %s\n' \
+                        "${cuda_canon}" "${probe_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+                    exit 2
+                fi
+            fi
+        else
+            resolved_cuda="${local_ordinals}"
+        fi
+    else
+        # Privileged or unisolated containers see more host devices and keep host indices.
+        if [[ "${nvidia_state}" == "list" && "${cuda_state}" == "list" && "${nvidia_canon}" != "${cuda_canon}" ]]; then
+            echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
+            exit 2
+        fi
+        resolved_cuda="${nvidia_canon:-${cuda_canon}}"
+    fi
+    masked_count="$(_probe_torch_device_count "${resolved_cuda}")"
+    if [[ ! "${masked_count}" =~ ^[0-9]+$ || "${masked_count}" -ne "${PPU_CI_DEVICE_COUNT}" ]]; then
+        printf 'Resolved CUDA_VISIBLE_DEVICES=%s exposes %s PPU device(s), expected %s\n' \
+            "${resolved_cuda}" "${masked_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+        exit 2
+    fi
+else
+    if [[ "${nvidia_state}" == "list" && "${cuda_state}" == "list" && "${nvidia_canon}" != "${cuda_canon}" ]]; then
+        echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    if [[ "${cuda_state}" == "list" ]]; then
+        resolved_cuda="${cuda_canon}"
+    elif [[ "${nvidia_canon}" == "${local_ordinals}" ]]; then
+        resolved_cuda="${local_ordinals}"
+    else
+        printf 'Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=%s\n' \
+            "${nvidia_canon}" >&2
+        exit 2
+    fi
+fi
+
+printf '[k8s-entrypoint] requested=%s unmasked=%s resolved_cuda=%s\n' \
+    "${PPU_CI_DEVICE_COUNT}" "${unmasked_count}" "${resolved_cuda}" >&2
+
+# Propagate validated K8s PPU device visibility to CUDA_VISIBLE_DEVICES while disabling container-toolkit wildcard mounts.
+export CUDA_VISIBLE_DEVICES="${resolved_cuda}"
 export NVIDIA_VISIBLE_DEVICES=void
 export PYTHONPYCACHEPREFIX=/tmp/pycache
 export HF_MODULES_CACHE=/tmp/hf-modules

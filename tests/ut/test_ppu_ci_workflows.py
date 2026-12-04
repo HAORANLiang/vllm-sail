@@ -5232,10 +5232,10 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         )
         assert trusted_checkout["uses"].startswith("actions/checkout@")
         assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
-        assert (
-            trusted_checkout["with"]["sparse-checkout"]
-            == "scripts/ci/ppu_k8s_pod_entrypoint.sh"
-        )
+        trusted_files = ["scripts/ci/ppu_k8s_pod_entrypoint.sh"]
+        if mode == "pin-ut":
+            trusted_files.append("scripts/ci/ppu_recipe_retention.py")
+        assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
         assert trusted_checkout["with"]["persist-credentials"] is False
 
         trusted_verify = next(
@@ -5596,6 +5596,106 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     )
     assert res_conflict.returncode != 0
     assert not any(art_conflict.rglob("*"))
+
+
+@pytest.mark.parametrize("case", ["worker", "monitor", "setup", "unset", "symlink"])
+def test_k8s_pin_ut_retains_failure_logs(tmp_path, case):
+    steps = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]["steps"]
+    retain_pos = next(
+        i
+        for i, step in enumerate(steps)
+        if step["name"] == "Retain private pin UT failure logs"
+    )
+    retain = steps[retain_pos]
+    assert steps[retain_pos - 1]["id"] == "collect"
+    upload = steps[retain_pos + 1]
+    assert upload["name"] == "Upload pin UT diagnostics"
+    assert "log_dir" not in upload["with"]["path"]
+    assert "always()" in retain["if"]
+    assert "steps.verify-trusted.outcome == 'success'" in retain["if"]
+    assert "steps.cluster.outcome == 'failure'" in retain["if"]
+    assert "steps.collect.outcome == 'failure'" in retain["if"]
+
+    artifacts = tmp_path / "artifacts"
+    log_dir = tmp_path / "logs"
+    setup = log_dir / "_setup"
+    job_dir = log_dir / "cluster-pin-ut"
+    retention_root = tmp_path / "private-retention"
+    for directory in (artifacts, log_dir, setup, job_dir, retention_root):
+        directory.mkdir(mode=0o700)
+    message = "AssertionError: the pin UT pod requires a PPU driver/device\n"
+    setup_log = setup / "setup-101-2.log"
+    setup_log.write_text("setup finished\n", encoding="utf-8")
+    expected_logs = {setup_log.name: setup_log.read_text()}
+    monitor = job_dir / "monitor.log"
+    if case == "worker":
+        (artifacts / "environment.log").write_text(message, encoding="utf-8")
+        (artifacts / "pin-ut.xml").write_text("<testsuite/>", encoding="utf-8")
+        monitor.write_text("[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK\n")
+        expected_logs["environment.log"] = message
+    elif case == "monitor":
+        expected_logs[monitor.name] = (
+            "worker failed before results could be produced\nretry \n"
+        )
+        monitor.write_text(
+            "worker failed before results could be produced\n"
+            "[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 0 ZGF0YQ==\n"
+            "retry SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 1 ZGF0YQ==\n"
+        )
+    elif case == "symlink":
+        monitor.symlink_to(setup_log)
+    for name in ("submit.log", "unlisted.log"):
+        (job_dir / name).write_text("private cluster log\n")
+    if case != "setup":
+        expected_logs["submit.log"] = "private cluster log\n"
+    else:
+        shutil.rmtree(job_dir)
+        (setup / "cleanup.log").write_text("cleanup after failed setup\n")
+        expected_logs["cleanup.log"] = "cleanup after failed setup\n"
+
+    outputs = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "TRUSTED_DIR": str(ROOT),
+        "PPU_CI_SOURCE_SHA": "a" * 40,
+        "PPU_CI_ARTIFACT_DIR": str(artifacts),
+        "LOG_DIR": str(log_dir),
+        "JOB_NAME": job_dir.name if case not in ("setup", "monitor") else "",
+        "PPU_CI_PRIVATE_RESULTS_ROOT": "" if case == "unset" else str(retention_root),
+        "TIER": retain["env"]["TIER"],
+        "MODEL_KEY": retain["env"]["MODEL_KEY"],
+        "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+        "GITHUB_WORKSPACE": str(tmp_path / "workspace"),
+        "GITHUB_RUN_ID": "101",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(outputs),
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", retain["run"]], env=env, capture_output=True, text=True
+    )
+    status = {"symlink": "failed", "unset": "not_configured"}.get(case, "retained")
+    assert result.returncode == (1 if status == "failed" else 0), result.stderr
+    assert outputs.read_text() == f"retention={status}\n"
+    assert str(retention_root) not in result.stdout + result.stderr
+    assert message.strip() not in result.stdout + result.stderr
+
+    destination = retention_root / "vllm-sail" / "101-2" / "pin_ut" / "main-verified"
+    if status != "retained":
+        assert not destination.exists()
+        return
+    assert {path.name for path in destination.iterdir()} == {
+        *expected_logs,
+        "index.json",
+    }
+    index = json.loads((destination / "index.json").read_text())
+    assert index["files"] == {
+        name: hashlib.sha256(value.encode()).hexdigest()
+        for name, value in expected_logs.items()
+    }
+    for name, value in expected_logs.items():
+        assert (destination / name).read_text() == value
+        assert stat.S_IMODE((destination / name).stat().st_mode) == 0o600
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
 
 
 def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(

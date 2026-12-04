@@ -39,11 +39,13 @@ def _setup_staged_workspace(tmp_path: Path, mode: str) -> tuple[Path, Path, Path
     container_root = tmp_path / "container_root"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    py_shim = bin_dir / "python3"
-    py_shim.write_text(
-        f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8"
-    )
-    py_shim.chmod(0o755)
+    for name in ("python", "python3"):
+        py_shim = bin_dir / name
+        py_shim.write_text(
+            f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
+            encoding="utf-8",
+        )
+        py_shim.chmod(0o755)
 
     src = staged / ".ppu-test-source-100-1"
     (src / ".github").mkdir(parents=True)
@@ -126,6 +128,8 @@ def test_k8s_pod_entrypoint_bash_syntax():
         ["bash", "-n", str(ENTRYPOINT)], capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    assert not re.search(r"\$\([^)]*<<['\"]?[A-Za-z0-9_]+['\"]?[^\n]*\|\|", text)
 
 
 @pytest.mark.parametrize(
@@ -427,32 +431,112 @@ def test_k8s_pod_entrypoint_rejects_oversized_structured_artifact(tmp_path):
     )
 
 
+def _install_fake_torch(
+    tmp_path: Path,
+    bin_dir: Path,
+    *,
+    host_device_count: int,
+    uuids: list[str] | None = None,
+) -> None:
+    site_dir = tmp_path / "fake_torch_site"
+    pkg_dir = site_dir / "torch"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    uuids_literal = repr(uuids or [])
+    (pkg_dir / "__init__.py").write_text(
+        "import os\n\n"
+        "class _Cuda:\n"
+        f"    _host_count = {host_device_count}\n"
+        f"    _uuids = {uuids_literal}\n\n"
+        "    @classmethod\n"
+        "    def device_count(cls) -> int:\n"
+        '        raw = os.environ.get("CUDA_VISIBLE_DEVICES")\n'
+        "        if raw is None:\n"
+        "            return cls._host_count\n"
+        "        s = raw.strip()\n"
+        '        if s in ("", "-1", "void", "none", "NoDevFiles"):\n'
+        "            return 0\n"
+        '        tokens = [t.strip() for t in s.split(",") if t.strip()]\n'
+        "        if not tokens:\n"
+        "            return 0\n"
+        "        if all(t.isdigit() for t in tokens):\n"
+        "            indices = [int(t) for t in tokens]\n"
+        "            if len(set(indices)) != len(indices):\n"
+        "                return 0\n"
+        "            if all(0 <= idx < cls._host_count for idx in indices):\n"
+        "                return len(indices)\n"
+        "            return 0\n"
+        "        if all(t in cls._uuids for t in tokens) and len(set(tokens)) == len(tokens):\n"
+        "            return len(tokens)\n"
+        "        return 0\n\n"
+        "cuda = _Cuda()\n",
+        encoding="utf-8",
+    )
+    for name in ("python", "python3"):
+        py_shim = bin_dir / name
+        py_shim.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-c" && "$#" -eq 4 ]]; then\n'
+            f'  export PYTHONPATH="{site_dir}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
+            f'  exec "{sys.executable}" -B -c "$4"\n'
+            "fi\n"
+            f'exec "{sys.executable}" "$@"\n',
+            encoding="utf-8",
+        )
+        py_shim.chmod(0o755)
+
+
 @pytest.mark.parametrize(
-    "mode,device_count,device_env,expected_cuda",
+    "mode,device_count,host_device_count,device_env,expected_cuda",
     [
-        ("pin-ut", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
-        ("upstream-reuse", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
-        ("recipe-sanity", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
-        ("model-test", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
-        ("recipe-sanity", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
-        ("model-test", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
-        ("pin-ut", "1", {"CUDA_VISIBLE_DEVICES": "3"}, "3"),
+        # Isolated non-privileged K8s pods: container only exposes the K allocated
+        # devices at 0..K-1 even when NVIDIA_VISIBLE_DEVICES carries host indices.
+        ("pin-ut", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        ("upstream-reuse", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        ("recipe-sanity", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        ("model-test", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        ("recipe-sanity", "2", 2, {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "0,1"),
+        ("model-test", "2", 2, {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "0,1"),
+        ("recipe-sanity", "4", 4, {"NVIDIA_VISIBLE_DEVICES": "4,5,6,7"}, "0,1,2,3"),
+        (
+            "recipe-sanity",
+            "2",
+            2,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "0,1"},
+            "0,1",
+        ),
         (
             "model-test",
             "1",
+            1,
+            {"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "PPU-card3"},
+            "PPU-card3",
+        ),
+        # Privileged / unisolated containers: host exposes all 8 cards, so host
+        # physical indices must be preserved in CUDA_VISIBLE_DEVICES.
+        ("pin-ut", "1", 8, {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
+        ("recipe-sanity", "2", 8, {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
+        (
+            "model-test",
+            "1",
+            8,
             {"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "3"},
             "3",
         ),
         (
             "recipe-sanity",
             "2",
+            8,
             {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "6, 7"},
             "6,7",
         ),
+        # Fallback when torch is unavailable in the runtime probe: allow only
+        # identity mappings (host ordinals already equal 0..K-1) or explicit CUDA_VISIBLE_DEVICES.
+        ("pin-ut", "1", None, {"NVIDIA_VISIBLE_DEVICES": "0"}, "0"),
+        ("pin-ut", "1", None, {"CUDA_VISIBLE_DEVICES": "3"}, "3"),
     ],
 )
 def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
-    tmp_path, mode, device_count, device_env, expected_cuda
+    tmp_path, mode, device_count, host_device_count, device_env, expected_cuda
 ):
     script_map = {
         "pin-ut": "ppu_pin_ut.sh",
@@ -461,6 +545,13 @@ def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
         "model-test": "ppu_e2e_smoke.sh",
     }
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
+    if host_device_count is not None:
+        _install_fake_torch(
+            tmp_path,
+            bin_dir,
+            host_device_count=host_device_count,
+            uuids=["PPU-card3"],
+        )
     src = staged / ".ppu-test-source-100-1"
     hf_home = tmp_path / "hf_cache"
     (hf_home / "hub").mkdir(parents=True)
@@ -514,48 +605,139 @@ def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
 
 
 @pytest.mark.parametrize(
-    "device_count,device_env,expected_err",
+    "device_count,host_device_count,device_env,expected_err",
     [
-        ("1", {}, "No visible PPU devices assigned"),
-        ("1", {"NVIDIA_VISIBLE_DEVICES": "all"}, "No visible PPU devices assigned"),
-        ("1", {"NVIDIA_VISIBLE_DEVICES": "void"}, "No visible PPU devices assigned"),
-        ("1", {"CUDA_VISIBLE_DEVICES": ""}, "No visible PPU devices assigned"),
-        ("1", {"CUDA_VISIBLE_DEVICES": "none"}, "No visible PPU devices assigned"),
+        ("1", None, {}, "No visible PPU devices assigned"),
+        (
+            "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "all"},
+            "No visible PPU devices assigned",
+        ),
+        (
+            "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "void"},
+            "No visible PPU devices assigned",
+        ),
+        (
+            "1",
+            None,
+            {"CUDA_VISIBLE_DEVICES": ""},
+            "No visible PPU devices assigned",
+        ),
+        (
+            "1",
+            None,
+            {"CUDA_VISIBLE_DEVICES": "none"},
+            "No visible PPU devices assigned",
+        ),
         (
             "2",
+            8,
             {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "0,1"},
             "Conflicting visible device assignments",
         ),
         (
+            "2",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "0,1"},
+            "Conflicting visible device assignments",
+        ),
+        (
+            "2",
+            8,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "4,5"},
+            "Conflicting visible device assignments",
+        ),
+        (
             "1",
+            None,
             {"NVIDIA_VISIBLE_DEVICES": "void", "CUDA_VISIBLE_DEVICES": "3"},
             "Conflicting visible device assignments",
         ),
         (
             "1",
+            None,
             {"NVIDIA_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": ""},
             "Conflicting visible device assignments",
         ),
         (
             "2",
+            None,
             {"NVIDIA_VISIBLE_DEVICES": "3"},
             "does not match PPU_CI_DEVICE_COUNT",
         ),
         (
             "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "0"},
+            "does not match PPU_CI_DEVICE_COUNT",
+        ),
+        (
+            "1",
+            None,
             {"NVIDIA_VISIBLE_DEVICES": "6,7"},
             "does not match PPU_CI_DEVICE_COUNT",
         ),
-        ("2", {"NVIDIA_VISIBLE_DEVICES": "3,3"}, "Duplicate device token"),
-        ("1", {"CUDA_VISIBLE_DEVICES": "all"}, "Wildcard 'all' is not supported"),
-        ("1", {"NVIDIA_VISIBLE_DEVICES": "3,bad!"}, "Invalid device token"),
-        ("1", {"NVIDIA_VISIBLE_DEVICES": "3,"}, "Malformed empty device entry"),
+        ("2", None, {"NVIDIA_VISIBLE_DEVICES": "3,3"}, "Duplicate device token"),
+        (
+            "1",
+            None,
+            {"CUDA_VISIBLE_DEVICES": "all"},
+            "Wildcard 'all' is not supported",
+        ),
+        ("1", None, {"NVIDIA_VISIBLE_DEVICES": "3,bad!"}, "Invalid device token"),
+        (
+            "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "3,"},
+            "Malformed empty device entry",
+        ),
+        (
+            "1",
+            0,
+            {"NVIDIA_VISIBLE_DEVICES": "3"},
+            "Container exposes 0 PPU device(s), expected at least 1",
+        ),
+        (
+            "4",
+            2,
+            {"NVIDIA_VISIBLE_DEVICES": "4,5,6,7"},
+            "Container exposes 2 PPU device(s), expected at least 4",
+        ),
+        (
+            "1",
+            1,
+            {"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "3"},
+            "CUDA_VISIBLE_DEVICES=3 exposes 0 PPU device(s), expected 1",
+        ),
+        (
+            "1",
+            1,
+            {"NVIDIA_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": "3"},
+            "CUDA_VISIBLE_DEVICES=3 exposes 0 PPU device(s), expected 1",
+        ),
+        (
+            "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "3"},
+            "Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=3",
+        ),
+        (
+            "2",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7"},
+            "Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=6,7",
+        ),
     ],
 )
 def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
-    tmp_path, device_count, device_env, expected_err
+    tmp_path, device_count, host_device_count, device_env, expected_err
 ):
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
+    if host_device_count is not None:
+        _install_fake_torch(tmp_path, bin_dir, host_device_count=host_device_count)
     env = {
         **_clean_host_device_env(),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -577,3 +759,34 @@ def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
     )
     assert res.returncode == 2
     assert expected_err in res.stderr
+
+
+@pytest.mark.parametrize(
+    "mode", ["pin-ut", "upstream-reuse", "recipe-sanity", "model-test"]
+)
+def test_k8s_pod_entrypoint_fails_closed_when_probe_unavailable_for_host_remap(
+    tmp_path, mode
+):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "3",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), mode],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 2
+    assert "Unable to probe container PPU isolation" in res.stderr
