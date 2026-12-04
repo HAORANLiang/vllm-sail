@@ -513,18 +513,22 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     trusted_checkout_workflows = {
         "_ppu-recipe-model-sanity.yaml",
         "ppu-accuracy-nightly.yaml",
-        "ppu-build-and-test.yaml",
     }
-    leaf_script_workflows = {
-        "_ppu-accuracy-tests.yaml",
-        "_ppu-kernel-perf.yaml",
+    k8s_pr_leaf_workflows = {
         "_ppu-model-tests.yaml",
         "_ppu-pin-ut.yaml",
         "_ppu-recipe-fast-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
     }
-    leaf_scripts = set()
-    for name in sorted(trusted_checkout_workflows | leaf_script_workflows):
+    bare_metal_leaf_workflows = {
+        "_ppu-accuracy-tests.yaml",
+        "_ppu-kernel-perf.yaml",
+    }
+    k8s_leaf_scripts = set()
+    bare_metal_leaf_scripts = set()
+    for name in sorted(
+        trusted_checkout_workflows | k8s_pr_leaf_workflows | bare_metal_leaf_workflows
+    ):
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
         job_with_image, set_image = next(
             (job, step)
@@ -532,8 +536,8 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             for step in job.get("steps", [])
             if step.get("name") == "Set the CI runtime image"
         )
-        assert set_image["if"] == "github.event_name != 'pull_request'"
         if name in trusted_checkout_workflows:
+            assert set_image["if"] == "github.event_name != 'pull_request'"
             trusted_checkout = next(
                 step
                 for step in job_with_image["steps"]
@@ -545,15 +549,28 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
                 'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"'
                 in set_image["run"]
             )
+        elif name in k8s_pr_leaf_workflows:
+            assert "if" not in set_image
+            assert set_image["id"] == "runtime-image"
+            assert set_image["uses"] == "actions/github-script@v7"
+            assert set_image["with"]["retries"] == 3
+            script_body = set_image["with"]["script"]
+            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "default_branch" in script_body
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
+            assert "core.setOutput('image', image);" in script_body
+            k8s_leaf_scripts.add(script_body)
         else:
+            assert set_image["if"] == "github.event_name != 'pull_request'"
             assert set_image["uses"] == "actions/github-script@v7"
             assert set_image["with"]["retries"] == 3
             script_body = set_image["with"]["script"]
             assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
             assert "ref: context.sha" in script_body
             assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
-            leaf_scripts.add(script_body)
-    assert len(leaf_scripts) == 1
+            bare_metal_leaf_scripts.add(script_body)
+    assert len(k8s_leaf_scripts) == 1
+    assert len(bare_metal_leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
     assert pipeline["jobs"]["build"]["secrets"] == {
@@ -716,15 +733,26 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         harness.write_text(
             "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
             "const sha = process.env.CTX_SHA;\n"
+            "const eventName = process.env.CTX_EVENT || 'workflow_dispatch';\n"
             "let exported = null;\n"
-            "const context = { sha, repo: { owner: 'vllm-project', repo: 'vllm-sail' } };\n"
+            "let outputImage = null;\n"
+            "const context = {\n"
+            "  eventName,\n"
+            "  sha,\n"
+            "  payload: { repository: { default_branch: 'main' } },\n"
+            "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
+            "};\n"
+            "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
             "const github = { rest: { repos: { getContent: async (args) => {\n"
-            "  if (args.ref !== sha || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
+            "  if (args.ref !== expectedRef || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
             "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
             "} } } };\n"
-            "const core = { exportVariable: (k, v) => { exported = `${k}=${v}`; } };\n"
+            "const core = {\n"
+            "  exportVariable: (k, v) => { exported = `${k}=${v}`; },\n"
+            "  setOutput: (k, v) => { outputImage = `${k}=${v}`; },\n"
+            "};\n"
             f"await (async () => {{\n{js_body}\n}})();\n"
-            "console.log(exported);\n",
+            "console.log(`${exported}|${outputImage}`);\n",
             encoding="utf-8",
         )
         for ref in valid_refs:
@@ -741,7 +769,21 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
                 check=False,
             )
             assert proc.returncode == 0, proc.stderr
-            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}"
+            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+            pr_proc = subprocess.run(
+                [node, str(harness)],
+                env={
+                    **os.environ,
+                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                    "CTX_SHA": "not-checked-for-pr",
+                    "CTX_EVENT": "pull_request",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert pr_proc.returncode == 0, pr_proc.stderr
+            assert pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
 
         for bad in invalid_payloads:
             payload = json.dumps(bad).encode("utf-8")

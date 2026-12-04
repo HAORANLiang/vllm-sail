@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Container entrypoint executed inside K8s PPU worker pods via cluster-run.
+set -Eeuo pipefail
+
+mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test}
+case "${mode}" in
+    pin-ut|upstream-reuse|recipe-sanity|model-test) ;;
+    *) printf 'Unknown K8s pod runtime mode: %s\n' "${mode}" >&2; exit 2 ;;
+esac
+
+: "${SOURCE_DIR:?SOURCE_DIR is required}"
+: "${SAIL_K8S_SOURCE_REL:?SAIL_K8S_SOURCE_REL is required}"
+: "${SAIL_K8S_WHEELS_REL:?SAIL_K8S_WHEELS_REL is required}"
+: "${SAIL_K8S_ART_NONCE:?SAIL_K8S_ART_NONCE is required}"
+: "${PPU_CI_SOURCE_SHA:?PPU_CI_SOURCE_SHA is required}"
+: "${PPU_CI_DEVICE_COUNT:?PPU_CI_DEVICE_COUNT is required}"
+: "${PPU_CI_REQUIRE_PR_ARTIFACT:?PPU_CI_REQUIRE_PR_ARTIFACT is required}"
+
+_validate_rel() {
+    local label=$1 rel=$2
+    [[ "${rel}" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]] || {
+        printf 'Invalid %s: %s\n' "${label}" "${rel}" >&2
+        exit 2
+    }
+}
+
+_validate_rel "SAIL_K8S_SOURCE_REL" "${SAIL_K8S_SOURCE_REL}"
+_validate_rel "SAIL_K8S_WHEELS_REL" "${SAIL_K8S_WHEELS_REL}"
+if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
+    : "${SAIL_K8S_UPSTREAM_REL:?SAIL_K8S_UPSTREAM_REL is required}"
+    _validate_rel "SAIL_K8S_UPSTREAM_REL" "${SAIL_K8S_UPSTREAM_REL}"
+fi
+
+[[ "${SAIL_K8S_ART_NONCE}" =~ ^[0-9a-f]{32}$ ]] || {
+    echo "SAIL_K8S_ART_NONCE must be a 32-character lowercase hex nonce" >&2
+    exit 2
+}
+
+[[ "${PPU_CI_DEVICE_COUNT}" =~ ^[1-8]$ ]] || {
+    echo "PPU_CI_DEVICE_COUNT must be between 1 and 8" >&2
+    exit 2
+}
+if [[ "${mode}" == "upstream-reuse" && "${PPU_CI_DEVICE_COUNT}" != "1" ]]; then
+    echo "upstream-reuse requires exactly one M890 device" >&2
+    exit 2
+fi
+[[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
+    echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
+    exit 2
+}
+
+_classify_device_var() {
+    local var_name=$1 allow_wildcard=$2
+    _dev_state=""
+    _dev_canon=""
+    _dev_count=0
+    if [[ -z "${!var_name+x}" ]]; then
+        _dev_state="unset"
+        return 0
+    fi
+    local raw="${!var_name}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    if [[ -z "${raw}" ]]; then
+        _dev_state="disabled"
+        return 0
+    fi
+    case "${raw}" in
+        [Aa][Ll][Ll])
+            if [[ "${allow_wildcard}" == "true" ]]; then
+                _dev_state="wildcard"
+                return 0
+            fi
+            echo "Wildcard 'all' is not supported in ${var_name}" >&2
+            exit 2
+            ;;
+        [Vv][Oo][Ii][Dd]|[Nn][Oo][Nn][Ee]|[Nn][Oo][Dd][Ee][Vv][Ff][Ii][Ll][Ee][Ss]|-1)
+            _dev_state="disabled"
+            return 0
+            ;;
+    esac
+    if [[ "${raw}" == *, || "${raw}" == ,* || "${raw}" == *,,* ]]; then
+        echo "Malformed empty device entry in ${var_name}" >&2
+        exit 2
+    fi
+    local IFS=','
+    local -a parts=()
+    read -r -a parts <<< "${raw}"
+    local tok="" canon="" count=0
+    for tok in "${parts[@]}"; do
+        tok="${tok#"${tok%%[![:space:]]*}"}"
+        tok="${tok%"${tok##*[![:space:]]}"}"
+        if [[ -z "${tok}" ]] || ! [[ "${tok}" =~ ^([0-9]+|(GPU|PPU|MIG)-[A-Za-z0-9-]+)$ ]]; then
+            echo "Invalid device token in ${var_name}" >&2
+            exit 2
+        fi
+        if [[ ",${canon}," == *",${tok},"* ]]; then
+            echo "Duplicate device token in ${var_name}" >&2
+            exit 2
+        fi
+        canon="${canon:+${canon},}${tok}"
+        count=$((count + 1))
+    done
+    _dev_state="list"
+    _dev_canon="${canon}"
+    _dev_count="${count}"
+}
+
+_classify_device_var NVIDIA_VISIBLE_DEVICES true
+nvidia_state="${_dev_state}"
+nvidia_canon="${_dev_canon}"
+nvidia_count="${_dev_count}"
+
+_classify_device_var CUDA_VISIBLE_DEVICES false
+cuda_state="${_dev_state}"
+cuda_canon="${_dev_canon}"
+cuda_count="${_dev_count}"
+
+resolved_devices=""
+resolved_count=0
+if [[ "${nvidia_state}" == "list" && "${cuda_state}" == "list" ]]; then
+    if [[ "${nvidia_canon}" != "${cuda_canon}" ]]; then
+        echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${nvidia_canon}"
+    resolved_count="${nvidia_count}"
+elif [[ "${nvidia_state}" == "list" ]]; then
+    if [[ "${cuda_state}" == "disabled" ]]; then
+        echo "Conflicting visible device assignments: CUDA_VISIBLE_DEVICES disables devices assigned by NVIDIA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${nvidia_canon}"
+    resolved_count="${nvidia_count}"
+elif [[ "${cuda_state}" == "list" ]]; then
+    if [[ "${nvidia_state}" == "disabled" ]]; then
+        echo "Conflicting visible device assignments: NVIDIA_VISIBLE_DEVICES disables devices assigned by CUDA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${cuda_canon}"
+    resolved_count="${cuda_count}"
+else
+    echo "No visible PPU devices assigned in NVIDIA_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES" >&2
+    exit 2
+fi
+
+if [[ "${resolved_count}" -ne "${PPU_CI_DEVICE_COUNT}" ]]; then
+    printf 'Assigned visible device count (%s) does not match PPU_CI_DEVICE_COUNT (%s)\n' \
+        "${resolved_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+    exit 2
+fi
+
+staged_root="$(realpath "${SOURCE_DIR}")"
+root_prefix="${SAIL_K8S_CONTAINER_ROOT:-}"
+if [[ -n "${root_prefix}" ]]; then
+    mkdir -p "${root_prefix}"
+    root_prefix="$(realpath "${root_prefix}")"
+fi
+
+source_dir="${root_prefix}/source"
+wheels_dir="${root_prefix}/wheels"
+upstream_dir="${root_prefix}/upstream"
+artifacts_dir="${root_prefix}/artifacts"
+
+if [[ ! -d "${staged_root}/${SAIL_K8S_SOURCE_REL}" || -L "${staged_root}/${SAIL_K8S_SOURCE_REL}" ]]; then
+    echo "Staged SAIL source directory is missing or invalid" >&2
+    exit 2
+fi
+if [[ ! -d "${staged_root}/${SAIL_K8S_WHEELS_REL}" || -L "${staged_root}/${SAIL_K8S_WHEELS_REL}" ]]; then
+    echo "Staged wheels directory is missing or invalid" >&2
+    exit 2
+fi
+
+rm -rf "${source_dir}" "${wheels_dir}" "${artifacts_dir}"
+mv "${staged_root}/${SAIL_K8S_SOURCE_REL}" "${source_dir}"
+mv "${staged_root}/${SAIL_K8S_WHEELS_REL}" "${wheels_dir}"
+mkdir -p "${artifacts_dir}"
+chmod 0700 "${artifacts_dir}"
+
+if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
+    if [[ ! -d "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" || -L "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" ]]; then
+        echo "Staged upstream source directory is missing or invalid" >&2
+        exit 2
+    fi
+    rm -rf "${upstream_dir}"
+    mv "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" "${upstream_dir}"
+    [[ -f "${upstream_dir}/vllm/__init__.py" ]] || {
+        echo "Staged upstream checkout is missing vllm/__init__.py" >&2
+        exit 2
+    }
+fi
+
+cleanup_and_pack() {
+    local code=$?
+    trap - EXIT
+    set +e
+    local smoke_log="${SAIL_K8S_SMOKE_SERVE_LOG:-/tmp/vllm_serve.log}"
+    if [[ "${mode}" == "model-test" && ! -e "${artifacts_dir}/serve.log" && -f "${smoke_log}" && ! -L "${smoke_log}" ]]; then
+        cp "${smoke_log}" "${artifacts_dir}/serve.log" >/dev/null 2>&1 || true
+    fi
+    if [[ -d "${artifacts_dir}" && ! -L "${artifacts_dir}" ]]; then
+        local py_bin
+        py_bin="$(command -v python3 || command -v python || true)"
+        if [[ -n "${py_bin}" ]]; then
+            local pack_rc=0
+            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" <<'PY' || pack_rc=$?
+import base64
+import hashlib
+import io
+import os
+import stat
+import sys
+import tarfile
+
+art_root = os.path.realpath(sys.argv[1])
+nonce = sys.argv[2]
+max_log_bytes = 2 * 1024 * 1024
+max_structured_bytes = 24 * 1024 * 1024
+max_total_bytes = 32 * 1024 * 1024
+total_bytes = 0
+
+entries = []
+for dirpath, dirs, files in os.walk(art_root, topdown=True, followlinks=False):
+    dirs[:] = [
+        d for d in sorted(dirs)
+        if not os.path.islink(os.path.join(dirpath, d))
+    ]
+    for fname in sorted(files):
+        full = os.path.join(dirpath, fname)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        rel = os.path.relpath(full, art_root).replace(os.sep, "/")
+        is_log = rel.endswith((".log", ".txt"))
+        entries.append((is_log, rel, full, st.st_size))
+
+entries.sort(key=lambda item: (item[0], item[1]))
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for is_log, rel, full, fsize in entries:
+        if not is_log and (fsize > max_structured_bytes or total_bytes + fsize > max_total_bytes):
+            msg = f"Structured artifact {rel} exceeds size budget ({fsize} bytes)"
+            print(msg, file=sys.stderr, flush=True)
+            print(f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {nonce} oversized_structured_artifact rel={rel} bytes={fsize}", flush=True)
+            sys.exit(1)
+        try:
+            with open(full, "rb") as handle:
+                if is_log and fsize > max_log_bytes:
+                    handle.seek(fsize - max_log_bytes)
+                    payload = b"[truncated to last 2 MiB]\n" + handle.read(max_log_bytes)
+                else:
+                    payload = handle.read()
+        except OSError:
+            continue
+        if not is_log and (len(payload) > max_structured_bytes or total_bytes + len(payload) > max_total_bytes):
+            msg = f"Structured artifact {rel} exceeds size budget ({len(payload)} bytes)"
+            print(msg, file=sys.stderr, flush=True)
+            print(f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {nonce} oversized_structured_artifact rel={rel} bytes={len(payload)}", flush=True)
+            sys.exit(1)
+        if total_bytes + len(payload) > max_total_bytes:
+            continue
+        total_bytes += len(payload)
+        info = tarfile.TarInfo(name=rel)
+        info.size = len(payload)
+        info.mode = 0o600
+        info.type = tarfile.REGTYPE
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        tf.addfile(info, io.BytesIO(payload))
+
+raw = buf.getvalue()
+digest = hashlib.sha256(raw).hexdigest()
+b64 = base64.b64encode(raw).decode("ascii")
+chunks = [b64[i:i + 76] for i in range(0, len(b64), 76)]
+print(f"SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw)}", flush=True)
+for idx, chunk in enumerate(chunks):
+    print(f"SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}", flush=False)
+print(f"SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}", flush=True)
+PY
+            if [[ "${pack_rc}" -ne 0 && "${code}" -eq 0 ]]; then
+                code=${pack_rc}
+            fi
+        fi
+    fi
+    exit "${code}"
+}
+trap cleanup_and_pack EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+verified_vllm_commit=$(tr -d '[:space:]' < "${source_dir}/.github/vllm-main-verified.commit")
+candidate_vllm_commit="${PPU_CI_CANDIDATE_UPSTREAM_COMMIT:-}"
+if [[ -n "${candidate_vllm_commit}" ]]; then
+    [[ "${candidate_vllm_commit}" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "PPU_CI_CANDIDATE_UPSTREAM_COMMIT must be an immutable SHA-1 value" >&2
+        exit 2
+    }
+    if [[ -n "${PPU_CI_EXPECTED_VLLM_COMMIT:-}" && "${PPU_CI_EXPECTED_VLLM_COMMIT}" != "${candidate_vllm_commit}" ]]; then
+        echo "PPU_CI_EXPECTED_VLLM_COMMIT must match PPU_CI_CANDIDATE_UPSTREAM_COMMIT" >&2
+        exit 2
+    fi
+fi
+expected_vllm_commit="${PPU_CI_EXPECTED_VLLM_COMMIT:-${candidate_vllm_commit:-${verified_vllm_commit}}}"
+expected_sail_commit="${PPU_CI_WHEEL_SOURCE_SHA:-${PPU_CI_SOURCE_SHA}}"
+for commit in "${verified_vllm_commit}" "${expected_vllm_commit}" "${expected_sail_commit}" "${PPU_CI_SOURCE_SHA}"; do
+    [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "PPU CI expected commits must be immutable SHA-1 values" >&2
+        exit 2
+    }
+done
+
+# Propagate validated K8s PPU device allocation to CUDA_VISIBLE_DEVICES while disabling container-toolkit wildcard mounts.
+export CUDA_VISIBLE_DEVICES="${resolved_devices}"
+export NVIDIA_VISIBLE_DEVICES=void
+export PYTHONPYCACHEPREFIX=/tmp/pycache
+export HF_MODULES_CACHE=/tmp/hf-modules
+export WHEELS_DIR="${wheels_dir}"
+export REQUIRE_PR_ARTIFACT="${PPU_CI_REQUIRE_PR_ARTIFACT}"
+export PPU_CI_SKIP_WHEEL_INSTALL=false
+export EXPECTED_VLLM_COMMIT="${expected_vllm_commit}"
+export EXPECTED_SAIL_COMMIT="${expected_sail_commit}"
+export VLLM_USE_RUST_FRONTEND=0
+export VLLM_USE_RUST_BENCH=0
+if [[ -n "${candidate_vllm_commit}" ]]; then
+    export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${candidate_vllm_commit}"
+fi
+
+case "${mode}" in
+    pin-ut)
+        export VLLM_SOURCE_ROOT="${upstream_dir}"
+        export UT_RESULTS_DIR="${artifacts_dir}"
+        bash "${source_dir}/scripts/ci/ppu_pin_ut.sh"
+        ;;
+    upstream-reuse)
+        export HF_HOME="${HF_HOME:-/nas_aisw/datasets/hf_cache}"
+        checkpoint_root="${PPU_CI_REUSE_CHECKPOINT_ROOT:-/nas_aisw/datasets/checkpoints/LLM}"
+        [[ -d "${HF_HOME}/hub" ]] || {
+            echo "HF_HOME must contain the offline hub cache" >&2
+            exit 2
+        }
+        [[ -d "${checkpoint_root}" ]] || {
+            echo "Reuse checkpoint root is missing" >&2
+            exit 2
+        }
+        export HF_HUB_CACHE="${HF_HOME}/hub"
+        export HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
+        export TRANSFORMERS_CACHE="${HF_HOME}/hub"
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
+        export REUSE_CHECKPOINT_ROOT="${checkpoint_root}"
+        export VLLM_SOURCE_ROOT="${upstream_dir}"
+        export REUSE_RESULTS_DIR="${artifacts_dir}/reuse"
+        export TESTED_SAIL_COMMIT="${PPU_CI_SOURCE_SHA}"
+        bash "${source_dir}/scripts/ci/ppu_upstream_reuse.sh"
+        ;;
+    recipe-sanity)
+        : "${MODEL_ID:?MODEL_ID is required for recipe-sanity}"
+        : "${RECIPE_PATH:?RECIPE_PATH is required for recipe-sanity}"
+        : "${POLICY_PATH:?POLICY_PATH is required for recipe-sanity}"
+        export HF_HOME="${PPU_CI_HF_HOME:-/nas_aisw/datasets/hf_cache}"
+        dg_cache_root="${PPU_CI_DG_CACHE_DIR:-/nas_aisw/vllmci_dgcache}"
+        [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
+        [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
+        export DG_JIT_CACHE_DIR="${dg_cache_root}"
+        export DG_CACHE_DIR="${dg_cache_root}"
+        export PPU_RECIPE_SOURCE_SHA="${PPU_CI_SOURCE_SHA}"
+        export PPU_CI_DEVICE_COUNT
+        export TIER="${TIER:-fast_sanity}"
+        export VARIANT="${VARIANT:-}"
+        export PRESET="${PRESET:-}"
+        export LAYER_MODE="${LAYER_MODE:-auto}"
+        export PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
+        export RESULTS_DIR="${artifacts_dir}"
+        export VLLM_PORT="${VLLM_PORT:-9985}"
+        bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh"
+        ;;
+    model-test)
+        MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}
+        : "${MODEL_ID:?MODEL_ID or legacy MODEL_PATH is required for model-test}"
+        : "${SERVED_NAME:?SERVED_NAME is required for model-test}"
+        : "${TP_SIZE:?TP_SIZE is required for model-test}"
+        [[ "${MODEL_ID}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
+            echo "MODEL_ID must be an owner/name Hugging Face ID" >&2
+            exit 2
+        }
+        export HF_HOME="${HF_HOME:-/nas_aisw/datasets/hf_cache}"
+        [[ -d "${HF_HOME}" ]] || { echo "HF_HOME is not a directory" >&2; exit 2; }
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
+        export EXTRA_SERVE_FLAGS="${EXTRA_SERVE_FLAGS:-}"
+        export SERVE_LOG="${artifacts_dir}/serve.log"
+        bash "${source_dir}/scripts/ci/ppu_e2e_smoke.sh"
+        ;;
+esac

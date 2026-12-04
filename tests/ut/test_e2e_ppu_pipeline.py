@@ -911,11 +911,22 @@ def test_model_workflow_is_call_only_and_uses_docker_runner() -> None:
     workflow = _workflow(MODEL_WORKFLOW)
     assert set(workflow[True]) == {"workflow_call"}
     assert workflow["jobs"]["prepare"]["runs-on"] == "ubuntu-latest"
-    assert workflow["jobs"]["e2e"]["runs-on"] == "8-ppu-m890p"
-    assert "container" not in workflow["jobs"]["e2e"]
-    text = MODEL_WORKFLOW.read_text()
-    assert 'ppu_runtime_container.sh" model-test' in text
-    assert "ppu-scheduler-action" not in text
+    e2e = workflow["jobs"]["e2e"]
+    assert e2e["runs-on"] == "sail-cluster"
+    assert e2e["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    import re
+
+    cluster = next(
+        step
+        for step in e2e["steps"]
+        if step.get("uses", "").startswith("t-head/ci-infra/cluster-run@")
+    )
+    assert re.fullmatch(r"t-head/ci-infra/cluster-run@[0-9a-f]{40}", cluster["uses"])
+    assert cluster["with"]["namespace"] == "ppu-sched"
+    assert cluster["with"]["node_selector"] == "board-type=ZW-M890P"
+    assert cluster["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    assert 'ppu_k8s_pod_entrypoint.sh" model-test' in cluster["with"]["command"]
+    assert "ppu-scheduler-action" not in MODEL_WORKFLOW.read_text()
 
 
 @pytest.mark.parametrize(

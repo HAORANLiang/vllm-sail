@@ -38,6 +38,7 @@ TITLE = re.compile(
 CASE_STATUSES = {"pass", "fail", "cancelled", "not_run"}
 REASONS = {
     *ppu_recipe_diagnostics.PHASES.values(),
+    "artifact_collection_failed",
     "completeness_failed",
     "eval_incomplete",
     "golden_config_mismatch",

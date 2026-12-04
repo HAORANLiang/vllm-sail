@@ -3959,6 +3959,7 @@ def resolve_recipe(
     recipe_path: Path,
     *,
     policy_path: Path | None = None,
+    base_dir: Path | None = None,
     tier: str | None = None,
     variant: str | None = None,
     hardware: str | None = None,
@@ -3982,7 +3983,11 @@ def resolve_recipe(
     policy: dict[str, Any] | None = None
     if policy_path is not None:
         policy = _load_yaml(policy_path)
-        validate_policy_structure(policy, context=str(policy_path), base_dir=REPO_ROOT)
+        validate_policy_structure(
+            policy,
+            context=str(policy_path),
+            base_dir=base_dir if base_dir is not None else REPO_ROOT,
+        )
 
     return _resolve_recipe_from_doc(
         recipe,

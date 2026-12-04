@@ -1,0 +1,579 @@
+# SPDX-License-Identifier: Apache-2.0
+import base64
+import hashlib
+import io
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+ENTRYPOINT = ROOT / "scripts" / "ci" / "ppu_k8s_pod_entrypoint.sh"
+VLLM_SHA = "1" * 40
+SAIL_SHA = "2" * 40
+CANDIDATE_SHA = "3" * 40
+ART_NONCE = "0123456789abcdef0123456789abcdef"
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _clean_host_device_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+    }
+
+
+def _setup_staged_workspace(tmp_path: Path, mode: str) -> tuple[Path, Path, Path]:
+    staged = tmp_path / "staged"
+    container_root = tmp_path / "container_root"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8"
+    )
+    py_shim.chmod(0o755)
+
+    src = staged / ".ppu-test-source-100-1"
+    (src / ".github").mkdir(parents=True)
+    (src / ".github" / "vllm-main-verified.commit").write_text(
+        VLLM_SHA + "\n", encoding="utf-8"
+    )
+    (src / "scripts" / "ci").mkdir(parents=True)
+
+    wheels = staged / ".ppu-test-wheels-100-1"
+    wheels.mkdir(parents=True)
+    (wheels / "wheel-manifest.json").write_text("{}\n", encoding="utf-8")
+
+    upstream = staged / ".ppu-test-upstream-100-1"
+    if mode in ("pin-ut", "upstream-reuse"):
+        (upstream / "vllm").mkdir(parents=True)
+        (upstream / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+
+    return staged, container_root, bin_dir
+
+
+def _extract_stdout_bundle(stdout: str, nonce: str = ART_NONCE) -> dict[str, bytes]:
+    begin_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
+    )
+    chunk_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
+    )
+    end_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
+    )
+    in_bundle = False
+    sha = None
+    size = None
+    chunks = []
+    expected_seq = 0
+    found = None
+    for line in stdout.splitlines():
+        m_begin = begin_re.match(line)
+        if m_begin and m_begin.group(1) == nonce:
+            assert not in_bundle
+            in_bundle = True
+            sha = m_begin.group(2)
+            size = int(m_begin.group(3))
+            chunks = []
+            expected_seq = 0
+            continue
+        if in_bundle:
+            m_chunk = chunk_re.match(line)
+            if m_chunk and m_chunk.group(1) == nonce:
+                assert int(m_chunk.group(2)) == expected_seq
+                chunks.append(m_chunk.group(3))
+                expected_seq += 1
+                continue
+            m_end = end_re.match(line)
+            if m_end and m_end.group(1) == nonce:
+                assert expected_seq == int(m_end.group(2))
+                found = (sha, size, "".join(chunks))
+                in_bundle = False
+                continue
+            continue
+    assert not in_bundle
+    assert found is not None, f"Missing bundle in stdout:\n{stdout}"
+    declared_sha, declared_size, b64_payload = found
+    raw = base64.b64decode(b64_payload, validate=True)
+    assert len(raw) == declared_size
+    assert hashlib.sha256(raw).hexdigest() == declared_sha
+    members = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            assert not member.issym()
+            assert not member.islnk()
+            if member.isreg():
+                members[member.name] = tf.extractfile(member).read()
+    return members
+
+
+def test_k8s_pod_entrypoint_bash_syntax():
+    assert ENTRYPOINT.is_file()
+    res = subprocess.run(
+        ["bash", "-n", str(ENTRYPOINT)], capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    "mode,inner_script,extra_env",
+    [
+        (
+            "pin-ut",
+            "ppu_pin_ut.sh",
+            {
+                "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+                "PPU_CI_EXPECTED_VLLM_COMMIT": CANDIDATE_SHA,
+                "PPU_CI_CANDIDATE_UPSTREAM_COMMIT": CANDIDATE_SHA,
+            },
+        ),
+        (
+            "upstream-reuse",
+            "ppu_upstream_reuse.sh",
+            {
+                "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+            },
+        ),
+        (
+            "recipe-sanity",
+            "ppu_e2e_recipe_sanity.sh",
+            {
+                "MODEL_ID": "zai-org/GLM-5",
+                "RECIPE_PATH": "tests/ppu/recipes/glm-5.3.yaml",
+                "POLICY_PATH": "tests/ppu/policy/models/glm-5.3.yaml",
+                "TIER": "fast_sanity",
+                "PPU_CI_QUEUE_S": "12",
+            },
+        ),
+        (
+            "model-test",
+            "ppu_e2e_smoke.sh",
+            {
+                "MODEL_ID": "Qwen/Qwen3-30B-A3B",
+                "SERVED_NAME": "qwen3",
+                "TP_SIZE": "1",
+            },
+        ),
+    ],
+)
+def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
+    tmp_path, mode, inner_script, extra_env
+):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
+    src = staged / ".ppu-test-source-100-1"
+
+    hf_home = tmp_path / "hf_cache"
+    (hf_home / "hub").mkdir(parents=True)
+    ckpt_root = tmp_path / "checkpoints"
+    ckpt_root.mkdir()
+    dg_cache = tmp_path / "dg_cache"
+    dg_cache.mkdir()
+
+    _write_exec(
+        src / "scripts" / "ci" / inner_script,
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'test "${CUDA_VISIBLE_DEVICES:-}" = "3"\n'
+        'test "${REQUIRE_PR_ARTIFACT:-}" = "true"\n'
+        'test "${PPU_CI_SKIP_WHEEL_INSTALL:-}" = "false"\n'
+        'test "${VLLM_USE_RUST_FRONTEND:-}" = "0"\n'
+        'test "${VLLM_USE_RUST_BENCH:-}" = "0"\n'
+        'out_dir="${UT_RESULTS_DIR:-${REUSE_RESULTS_DIR:-${RESULTS_DIR:-$(dirname "${SERVE_LOG}")}}}"\n'
+        'mkdir -p "${out_dir}"\n'
+        f'printf "mode={mode} cvd=%s vllm=%s sail=%s\\n" '
+        '"$CUDA_VISIBLE_DEVICES" "$EXPECTED_VLLM_COMMIT" "$EXPECTED_SAIL_COMMIT" '
+        '> "${out_dir}/probe.txt"\n'
+        'ln -s /etc/passwd "${out_dir}/ignored-symlink.log"\n',
+    )
+
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
+        "CUDA_VISIBLE_DEVICES": "3",
+        "HF_HOME": str(hf_home),
+        "PPU_CI_HF_HOME": str(hf_home),
+        "PPU_CI_REUSE_CHECKPOINT_ROOT": str(ckpt_root),
+        "PPU_CI_DG_CACHE_DIR": str(dg_cache),
+        **extra_env,
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+
+    members = _extract_stdout_bundle(res.stdout)
+    expected_key = "reuse/probe.txt" if mode == "upstream-reuse" else "probe.txt"
+    assert expected_key in members
+    assert "ignored-symlink.log" not in members
+    assert "reuse/ignored-symlink.log" not in members
+    expected_vllm = extra_env.get("PPU_CI_EXPECTED_VLLM_COMMIT", VLLM_SHA)
+    assert (
+        members[expected_key].decode("utf-8").strip()
+        == f"mode={mode} cvd=3 vllm={expected_vllm} sail={SAIL_SHA}"
+    )
+
+
+def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
+    src = staged / ".ppu-test-source-100-1"
+    hf_home = tmp_path / "hf_cache"
+    (hf_home / "hub").mkdir(parents=True)
+    smoke_log = tmp_path / "vllm_serve.log"
+
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_e2e_smoke.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "smoke-serve-ok\\n" > "{smoke_log}"\n',
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "SAIL_K8S_SMOKE_SERVE_LOG": str(smoke_log),
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+        "HF_HOME": str(hf_home),
+        "MODEL_ID": "Qwen/Qwen3-30B-A3B",
+        "SERVED_NAME": "qwen3",
+        "TP_SIZE": "1",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "model-test"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+    members = _extract_stdout_bundle(res.stdout)
+    assert members == {"serve.log": b"smoke-serve-ok\n"}
+
+
+def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    src = staged / ".ppu-test-source-100-1"
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_pin_ut.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'echo "partial-log" > "${UT_RESULTS_DIR}/pin-ut.log"\n'
+        "exit 17\n",
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 17
+    members = _extract_stdout_bundle(res.stdout)
+    assert members == {"pin-ut.log": b"partial-log\n"}
+
+
+@pytest.mark.parametrize(
+    "mode,overrides,expected_err",
+    [
+        ("unknown", {}, "Unknown K8s pod runtime mode"),
+        ("pin-ut", {"SAIL_K8S_SOURCE_REL": "../escape"}, "Invalid SAIL_K8S_SOURCE_REL"),
+        ("pin-ut", {"PPU_CI_DEVICE_COUNT": "0"}, "PPU_CI_DEVICE_COUNT must be between"),
+        (
+            "upstream-reuse",
+            {"PPU_CI_DEVICE_COUNT": "2"},
+            "upstream-reuse requires exactly one M890 device",
+        ),
+        (
+            "pin-ut",
+            {"SAIL_K8S_ART_NONCE": "not-a-valid-hex-nonce"},
+            "SAIL_K8S_ART_NONCE must be a 32-character lowercase hex nonce",
+        ),
+    ],
+)
+def test_k8s_pod_entrypoint_rejects_invalid_inputs(
+    tmp_path, mode, overrides, expected_err
+):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+        **overrides,
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
+    )
+    assert res.returncode != 0
+    assert expected_err in res.stderr
+
+
+def test_k8s_pod_entrypoint_packs_large_junit_xml_without_truncation(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    src = staged / ".ppu-test-source-100-1"
+    row = '<testcase classname="suite" name="test_case_' + ("x" * 180) + '"/>\n'
+    repeat = (4_200_000 // len(row)) + 10
+    xml_body = (
+        f'<testsuite tests="{repeat}">\n' + (row * repeat) + "</testsuite>\n"
+    ).encode("utf-8")
+    assert len(xml_body) > 4 * 1024 * 1024
+    raw_xml = tmp_path / "large-pin-ut.xml"
+    raw_xml.write_bytes(xml_body)
+
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_pin_ut.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'cp "{raw_xml}" "${{UT_RESULTS_DIR}}/pin-ut.xml"\n',
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+    members = _extract_stdout_bundle(res.stdout)
+    assert members["pin-ut.xml"] == xml_body
+    root = ET.fromstring(members["pin-ut.xml"].decode("utf-8"))
+    assert root.tag == "testsuite"
+
+
+def test_k8s_pod_entrypoint_rejects_oversized_structured_artifact(tmp_path):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    src = staged / ".ppu-test-source-100-1"
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_pin_ut.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'truncate -s 25165888 "${UT_RESULTS_DIR}/pin-ut.xml" 2>/dev/null || '
+        'dd if=/dev/zero of="${UT_RESULTS_DIR}/pin-ut.xml" bs=1 seek=25165887 count=1 status=none\n',
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode != 0
+    assert (
+        f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {ART_NONCE} oversized_structured_artifact"
+        in res.stdout
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,device_count,device_env,expected_cuda",
+    [
+        ("pin-ut", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
+        ("upstream-reuse", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
+        ("recipe-sanity", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
+        ("model-test", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
+        ("recipe-sanity", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
+        ("model-test", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
+        ("pin-ut", "1", {"CUDA_VISIBLE_DEVICES": "3"}, "3"),
+        (
+            "model-test",
+            "1",
+            {"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "3"},
+            "3",
+        ),
+        (
+            "recipe-sanity",
+            "2",
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "6, 7"},
+            "6,7",
+        ),
+    ],
+)
+def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
+    tmp_path, mode, device_count, device_env, expected_cuda
+):
+    script_map = {
+        "pin-ut": "ppu_pin_ut.sh",
+        "upstream-reuse": "ppu_upstream_reuse.sh",
+        "recipe-sanity": "ppu_e2e_recipe_sanity.sh",
+        "model-test": "ppu_e2e_smoke.sh",
+    }
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
+    src = staged / ".ppu-test-source-100-1"
+    hf_home = tmp_path / "hf_cache"
+    (hf_home / "hub").mkdir(parents=True)
+    ckpt_root = tmp_path / "checkpoints"
+    ckpt_root.mkdir()
+    dg_cache = tmp_path / "dg_cache"
+    dg_cache.mkdir()
+
+    _write_exec(
+        src / "scripts" / "ci" / script_map[mode],
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'out_dir="${UT_RESULTS_DIR:-${REUSE_RESULTS_DIR:-${RESULTS_DIR:-$(dirname "${SERVE_LOG}")}}}"\n'
+        'mkdir -p "${out_dir}"\n'
+        'printf "CUDA=%s NVIDIA=%s\\n" "${CUDA_VISIBLE_DEVICES-<unset>}" "${NVIDIA_VISIBLE_DEVICES-<unset>}" > "${out_dir}/devices.txt"\n',
+    )
+
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": device_count,
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "HF_HOME": str(hf_home),
+        "PPU_CI_HF_HOME": str(hf_home),
+        "PPU_CI_REUSE_CHECKPOINT_ROOT": str(ckpt_root),
+        "PPU_CI_DG_CACHE_DIR": str(dg_cache),
+        "MODEL_ID": "Qwen/Qwen3-30B-A3B",
+        "SERVED_NAME": "qwen3",
+        "TP_SIZE": device_count,
+        "RECIPE_PATH": "tests/ppu/recipes/glm-5.3.yaml",
+        "POLICY_PATH": "tests/ppu/policy/models/glm-5.3.yaml",
+        **device_env,
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+    members = _extract_stdout_bundle(res.stdout)
+    expected_key = "reuse/devices.txt" if mode == "upstream-reuse" else "devices.txt"
+    assert (
+        members[expected_key].decode("utf-8").strip()
+        == f"CUDA={expected_cuda} NVIDIA=void"
+    )
+
+
+@pytest.mark.parametrize(
+    "device_count,device_env,expected_err",
+    [
+        ("1", {}, "No visible PPU devices assigned"),
+        ("1", {"NVIDIA_VISIBLE_DEVICES": "all"}, "No visible PPU devices assigned"),
+        ("1", {"NVIDIA_VISIBLE_DEVICES": "void"}, "No visible PPU devices assigned"),
+        ("1", {"CUDA_VISIBLE_DEVICES": ""}, "No visible PPU devices assigned"),
+        ("1", {"CUDA_VISIBLE_DEVICES": "none"}, "No visible PPU devices assigned"),
+        (
+            "2",
+            {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "0,1"},
+            "Conflicting visible device assignments",
+        ),
+        (
+            "1",
+            {"NVIDIA_VISIBLE_DEVICES": "void", "CUDA_VISIBLE_DEVICES": "3"},
+            "Conflicting visible device assignments",
+        ),
+        (
+            "1",
+            {"NVIDIA_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": ""},
+            "Conflicting visible device assignments",
+        ),
+        (
+            "2",
+            {"NVIDIA_VISIBLE_DEVICES": "3"},
+            "does not match PPU_CI_DEVICE_COUNT",
+        ),
+        (
+            "1",
+            {"NVIDIA_VISIBLE_DEVICES": "6,7"},
+            "does not match PPU_CI_DEVICE_COUNT",
+        ),
+        ("2", {"NVIDIA_VISIBLE_DEVICES": "3,3"}, "Duplicate device token"),
+        ("1", {"CUDA_VISIBLE_DEVICES": "all"}, "Wildcard 'all' is not supported"),
+        ("1", {"NVIDIA_VISIBLE_DEVICES": "3,bad!"}, "Invalid device token"),
+        ("1", {"NVIDIA_VISIBLE_DEVICES": "3,"}, "Malformed empty device entry"),
+    ],
+)
+def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
+    tmp_path, device_count, device_env, expected_err
+):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": device_count,
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        **device_env,
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "model-test"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 2
+    assert expected_err in res.stderr
