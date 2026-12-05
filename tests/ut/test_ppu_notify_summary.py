@@ -152,17 +152,22 @@ class NotifySummaryTest(unittest.TestCase):
             Path(__file__).resolve().parents[2]
             / ".github/workflows/ppu-accuracy-nightly.yaml"
         )
-        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        workflow_doc = yaml.safe_load(workflow.read_text())
+        notify_input = workflow_doc[True]["workflow_dispatch"]["inputs"]["notify"]
+        self.assertEqual("boolean", notify_input["type"])
+        self.assertIs(False, notify_input["default"])
+        jobs = workflow_doc["jobs"]
         self.assertEqual(
             "${{ steps.select.outputs.full_run }}",
             jobs["select"]["outputs"]["full_run"],
         )
+        self.assertIn("-f notify=true", jobs["dispatch-release"]["steps"][0]["run"])
         job = jobs["notify-summary"]
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
         self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && needs.select.result == 'success' && "
-            "needs.select.outputs.full_run == 'true')",
+            "(github.event_name == 'workflow_dispatch' && inputs.notify == true && "
+            "needs.select.result == 'success' && needs.select.outputs.full_run == 'true')",
             condition,
         )
         self.assertIn(

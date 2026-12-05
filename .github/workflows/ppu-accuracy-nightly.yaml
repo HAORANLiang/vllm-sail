@@ -73,6 +73,11 @@ on:
         required: false
         default: false
         type: boolean
+      notify:
+        description: "Send Nightly summary notification on official branches (default: false; scheduled runs always notify)"
+        required: false
+        default: false
+        type: boolean
 
   schedule:
     - cron: "0 16 * * *"
@@ -139,7 +144,7 @@ jobs:
           MODELS: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && 'recipe:all' || '' }}
         run: |
           gh workflow run ppu-accuracy-nightly.yaml --repo "$GITHUB_REPOSITORY" \
-            --ref releases/v0.34.0 -f "models=$MODELS"
+            --ref releases/v0.34.0 -f "models=$MODELS" -f notify=true
 
   build:
     name: Build nightly wheels
@@ -633,8 +638,8 @@ jobs:
       github.repository == 'vllm-project/vllm-sail' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/releases/')) &&
       ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' && needs.select.result == 'success' &&
-        needs.select.outputs.full_run == 'true'))
+       (github.event_name == 'workflow_dispatch' && inputs.notify == true &&
+        needs.select.result == 'success' && needs.select.outputs.full_run == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
