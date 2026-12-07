@@ -1155,10 +1155,11 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         "group": "upstream-post-merge-ppu-slot",
         "cancel-in-progress": False,
     }
-    assert wf["concurrency"] == {
-        "group": "upstream-post-merge-state",
-        "cancel-in-progress": False,
-    }
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in wf["concurrency"]["group"]
+    assert "upstream-post-merge-state" in wf["concurrency"]["group"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["route"]["if"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["publish-and-triage"]["if"]
     assert jobs["build"]["with"]["diagnostics_mode"] == "public"
     assert jobs["build"]["with"]["resolve_native_donors"] is True
     assert "ppu-build-and-test.yaml" not in wf_raw

@@ -4,7 +4,7 @@
 
 Implements the three-gear post-merge cadence without upstream repository hooks
 or cross-repository write permissions:
-  1. ``probe`` (every 4-6h): SDK-container CPU fast check + sliding-window 1-PPU
+  1. ``probe`` (1x daily): SDK-container CPU fast check + sliding-window 1-PPU
      unified Recipe sanity smoke, with control-first binary search bisection on
      ``(last_green_sha..red_sha]`` when red;
   2. ``daily_pin_bump`` (1x daily): promotes the latest probe-verified upstream
@@ -49,7 +49,7 @@ DEFAULT_UPSTREAM_URL = "https://github.com/vllm-project/vllm.git"
 DEFAULT_VERIFIED_PIN_FILE = REPO_ROOT / ".github" / "vllm-main-verified.commit"
 DEFAULT_RELEASE_TAG_FILE = REPO_ROOT / ".github" / "vllm-release-tag.commit"
 DEFAULT_KERNEL_MANIFEST = REPO_ROOT / "csrc" / "upstream" / "manifest.toml"
-PROBE_CRON = "23 */5 * * *"
+PROBE_CRON = "30 22 * * *"
 DAILY_PIN_CRON = "41 1 * * *"
 
 SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
