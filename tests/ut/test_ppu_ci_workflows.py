@@ -1201,6 +1201,7 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
     assert set(config["jobs"]) == {"cpu-unit-tests"}
     cpu = config["jobs"]["cpu-unit-tests"]
     assert cpu["runs-on"] == "ubuntu-latest"
+    assert cpu["timeout-minutes"] == 45
     assert cpu["strategy"]["matrix"]["python-version"] == [
         "3.10",
         "3.11",
@@ -1219,9 +1220,25 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
             assert step["run"] == (
                 "python -m pip install --no-cache-dir -r requirements/dev.txt"
             )
+    pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
+    assert len(pytest_steps) == 2
+    cov_step = next(
+        step
+        for step in pytest_steps
+        if step.get("if") == "matrix.python-version == '3.11'"
+    )
+    plain_step = next(
+        step
+        for step in pytest_steps
+        if step.get("if") == "matrix.python-version != '3.11'"
+    )
+    assert "--cov=vllm_sail" in cov_step["run"]
+    assert "--cov-branch" in cov_step["run"]
+    assert "--cov" not in plain_step["run"]
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
+    assert coverage.get("if") == "matrix.python-version == '3.11'"
     assert coverage["with"]["override_commit"] == expected_ref
     assert coverage["with"]["override_pr"] == "${{ inputs.pr_number }}"
     assert coverage["with"]["override_branch"] == (

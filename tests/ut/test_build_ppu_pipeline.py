@@ -821,18 +821,20 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     unit_tests = yaml.safe_load((WORKFLOW.parent / "ut.yaml").read_text())
     assert set(unit_tests["jobs"]) == {"cpu-unit-tests"}
     cpu = unit_tests["jobs"]["cpu-unit-tests"]
-    command = next(
+    commands = [
         shlex.split(step["run"])
         for step in cpu["steps"]
         if "pytest" in step.get("run", "")
-    )
-    assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
-    assert command[7] == (
-        "not upstream_source and not requires_runtime and not ppu "
-        "and not cap80 and not cap89"
-    )
+    ]
+    assert len(commands) == 2
     narrowing = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
-    assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
+    for command in commands:
+        assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
+        assert command[7] == (
+            "not upstream_source and not requires_runtime and not ppu "
+            "and not cap80 and not cap89"
+        )
+        assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin
