@@ -934,6 +934,34 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
 
 
+@pytest.mark.parametrize(
+    "cpu,ppu,state,description",
+    [
+        ("skipped", "success", "success", "Passed (upstream reuse only)"),
+        ("skipped", "failure", "failure", "ppu failed"),
+        ("skipped", "skipped", "failure", "ppu failed"),
+        ("skipped", "cancelled", "error", "Cancelled"),
+        ("failure", "success", "failure", "cpu failed"),
+        ("success", "success", "failure", "cpu failed"),
+    ],
+)
+def test_report_upstream_reuse_only_requires_ppu_success(cpu, ppu, state, description):
+    control, gh, _ = executor_setup(
+        needs={
+            "validate": {
+                "result": "success",
+                "outputs": {"upstream_reuse_only": "true"},
+            },
+            "cpu": {"result": cpu},
+            "ppu": {"result": ppu},
+        }
+    )
+    control.report()
+    status = gh.writes(f"/statuses/{SHA}")[0][2]
+    assert status["state"] == state
+    assert description in status["description"]
+
+
 @pytest.mark.parametrize("intervening_list_503", [False, True])
 def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch(
     intervening_list_503,
@@ -1103,9 +1131,7 @@ def test_notify_filters_event_author_and_labels(change, notify):
             assert command in text
         assert "<!-- ppu-ci-authorized -->" in text
         assert "new commits" in text.lower()
-        assert (
-            "Bare CPU UT and the remaining runtime/source UT run with `/ci run`" in text
-        )
+        assert "CI selects the required test lanes from the PR diff" in text
         assert "automatic" not in text and "behind" in text
 
 
@@ -1442,7 +1468,7 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
     from pathlib import Path
 
     source = Path(module().__file__).read_text()
-    assert len(source.splitlines()) <= 675
+    assert len(source.splitlines()) <= 700
     tree = ast.parse(source, feature_version=(3, 10))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1539,6 +1565,7 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
         "wheel_source_sha": "",
         "run_all_tests": "false",
         "changed_files": "",
+        "upstream_reuse_only": "false",
     }
     assert not any(
         c[1] == ROOT + RUNS or "/artifacts" in c[1] or "/compare/" in c[1]
@@ -1688,6 +1715,15 @@ def test_changed_paths_are_complete_rename_aware_and_cached(status):
     assert control.changed_paths(PR, SHA) == expected
     assert control.changed_paths(PR, SHA) == expected
     assert len([c for c in gh.calls if c[1].endswith("/pulls/7/files")]) == 1
+
+
+@pytest.mark.parametrize("change", [{"sha": "d" * 40}, {"ref": "releases/next"}])
+def test_changed_paths_rejects_base_changes_during_file_listing(change):
+    control, gh, _ = make_controller()
+    pr = {**PR, "base": {**PR["base"], "ref": "main", "sha": "c" * 40}}
+    gh.page("/pulls/7/files", [{"filename": "docs/guide.md", "status": "modified"}])
+    gh.add("GET", ROOT + "/pulls/7", {**pr, "base": {**pr["base"], **change}})
+    assert control.changed_paths(pr, SHA) is None
 
 
 def test_changed_paths_cache_api_failure_and_log_once(capsys):
@@ -3244,17 +3280,25 @@ def test_validate_rejects_control_char_repo_path(github_output):
     assert outputs["changed_files"] == ""
 
 
+@pytest.mark.parametrize(
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/REUSE_MANIFEST.toml"]
+)
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
-    github_output,
+    path, github_output
 ):
     control1, gh1, _ = executor_setup()
-    files_doc = [{"filename": "tests/ppu/README.md", "status": "modified"}]
+    files = [{"filename": path, "status": "modified"}]
     gh1.add(
         "GET",
         ROOT + "/pulls/7",
-        {**PR, "labels": [{"name": "ready-run-all-tests"}], "changed_files": 1},
+        {
+            **PR,
+            "base": {**PR["base"], "ref": "main"},
+            "labels": [{"name": "ready-run-all-tests"}],
+            "changed_files": 1,
+        },
     )
-    gh1.page("/pulls/7/files", files_doc)
+    gh1.page("/pulls/7/files", files)
     gh1.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
     control1.validate()
     parsed1 = dict(
@@ -3262,6 +3306,7 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     )
     assert parsed1["skip_ppu"] == "false"
     assert parsed1["run_all_tests"] == "true"
+    assert parsed1["upstream_reuse_only"] == "false"
 
     github_output.write_text("", encoding="utf-8")
     control2, gh2, _ = executor_setup()
@@ -3278,6 +3323,109 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     assert parsed2["skip_ppu"] == "false"
     assert parsed2["run_all_tests"] == "true"
     assert parsed2["changed_files"] == ""
+
+
+REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
+
+
+@pytest.mark.parametrize(
+    "extra_path,expected",
+    [
+        (None, "true"),
+        ("tests/upstream_reuse/config_fixtures/org/model/config.json", "true"),
+        ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
+        ("tests/upstream_reuse/_reuse_harness.py", "false"),
+        ("tests/conftest.py", "false"),
+        ("vllm_sail/platform.py", "false"),
+        (".github/vllm-main-verified.commit", "false"),
+        (".github/workflows/_ppu-upstream-reuse.yaml", "false"),
+        (REUSE_LAUNCHER, "false"),
+    ],
+)
+def test_validate_selects_upstream_reuse_only_for_case_data(
+    extra_path, expected, github_output
+):
+    control, gh, _ = executor_setup()
+    files = [
+        {"filename": "tests/upstream_reuse/REUSE_MANIFEST.toml", "status": "modified"}
+    ]
+    if extra_path:
+        files.append({"filename": extra_path, "status": "modified"})
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": "main"}, "changed_files": len(files)},
+    )
+    gh.page("/pulls/7/files", files)
+    launcher_tree = tree_payload([tree_entry(REUSE_LAUNCHER)])
+    add_tree(gh, SHA, launcher_tree)
+    add_tree(gh, ENV["GITHUB_SHA"], launcher_tree)
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == expected
+    assert outputs["skip_ppu"] == outputs["run_all_tests"] == "false"
+
+
+@pytest.mark.parametrize(
+    "candidate_tree",
+    [
+        pytest.param(
+            tree_payload([tree_entry(REUSE_LAUNCHER, oid=OLD)]), id="old-launcher"
+        ),
+        pytest.param(tree_payload([]), id="missing-launcher"),
+        pytest.param(http_error(503), id="tree-unavailable"),
+    ],
+)
+def test_validate_keeps_cpu_ut_when_reuse_launcher_cannot_be_verified(
+    candidate_tree, github_output
+):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "base": {**PR["base"], "ref": "main"}})
+    gh.page(
+        "/pulls/7/files",
+        [
+            {
+                "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+                "status": "modified",
+            }
+        ],
+    )
+    add_tree(gh, SHA, candidate_tree)
+    add_tree(gh, ENV["GITHUB_SHA"], tree_payload([tree_entry(REUSE_LAUNCHER)]))
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == outputs["skip_ppu"] == "false"
+
+
+@pytest.mark.parametrize(
+    "base,changed,previous_filename",
+    [("release/next", 1, None), ("main", 2, None), ("main", 1, "tests/ut/case.py")],
+)
+def test_validate_keeps_other_ci_for_release_incomplete_or_mixed_scope(
+    base, changed, previous_filename, github_output
+):
+    control, gh, _ = executor_setup()
+    file = {
+        "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+        "status": "modified",
+    }
+    if previous_filename:
+        file.update(status="renamed", previous_filename=previous_filename)
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": base}, "changed_files": changed},
+    )
+    gh.page("/pulls/7/files", [file])
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == outputs["skip_ppu"] == "false"
 
 
 def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():

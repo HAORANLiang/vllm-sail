@@ -197,7 +197,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "pr_number": "${{ inputs.pr_number }}",
         "pr_head_ref": "${{ needs.validate.outputs.pr_head_ref }}",
     }
-    assert "if" not in cpu
+    assert cpu["if"] == "needs.validate.outputs.upstream_reuse_only != 'true'"
     assert "secrets" not in cpu
     ppu = jobs["ppu"]
     assert ppu["needs"] == "validate"
@@ -212,6 +212,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "wheel_source_sha": "${{ needs.validate.outputs.wheel_source_sha }}",
         "run_all_tests": "${{ needs.validate.outputs.run_all_tests == 'true' }}",
         "changed_files": "${{ needs.validate.outputs.changed_files }}",
+        "upstream_reuse_only": "${{ needs.validate.outputs.upstream_reuse_only == 'true' }}",
     }
     validate = jobs["validate"]
     assert validate["permissions"] == {
@@ -232,6 +233,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "wheel_source_sha",
             "run_all_tests",
             "changed_files",
+            "upstream_reuse_only",
         )
     }
     report = jobs["report"]
@@ -387,6 +389,7 @@ def test_pr_pipeline_structure():
         "wheel_source_sha",
         "run_all_tests",
         "changed_files",
+        "upstream_reuse_only",
     }
     assert inputs["pr_head_sha"]["type"] == "string"
     assert inputs["pr_head_sha"]["required"] is True
@@ -445,6 +448,8 @@ def test_pr_pipeline_structure():
     }
     assert inputs["resolve_native_donors"]["type"] == "boolean"
     assert inputs["resolve_native_donors"]["default"] is False
+    assert inputs["upstream_reuse_only"]["type"] == "boolean"
+    assert inputs["upstream_reuse_only"]["default"] is False
     assert build["needs"] == "runtime-image"
     assert jobs["gate"]["needs"] == [
         "runtime-image",
@@ -462,6 +467,7 @@ def test_pr_pipeline_structure():
         "JOB_RESULTS": "${{ toJSON(needs) }}",
         "SKIP_PPU": "${{ inputs.skip_ppu }}",
         "SKIP_DEVICE_TESTS": "${{ inputs.skip_device_tests }}",
+        "UPSTREAM_REUSE_ONLY": "${{ inputs.upstream_reuse_only }}",
         "RUN_ALL_TESTS": "${{ inputs.run_all_tests || '' }}",
         "EXISTING_BUILD_RUN_ID": "${{ inputs.existing_build_run_id || '' }}",
         "WHEEL_SOURCE_SHA": "${{ inputs.wheel_source_sha || '' }}",
@@ -568,6 +574,26 @@ def test_skip_device_tests_guards_the_device_lanes():
         assert not expression(jobs[job_id]["if"], context)
     assert expression(jobs["build"]["if"], context)
     assert expression(jobs["gate"]["if"], context)
+
+
+@pytest.mark.parametrize("recipe_supported", ["true", "false"])
+def test_upstream_reuse_only_skips_unrelated_ppu_lanes(build_jobs, recipe_supported):
+    context = {
+        "github.event_name": "workflow_dispatch",
+        "inputs.upstream_reuse_only": True,
+        "needs.runtime-image.result": "success",
+        "needs.runtime-image.outputs.upstream_reuse": "true",
+        "needs.runtime-image.outputs.recipe_sanity": recipe_supported,
+        "needs.build.result": "success",
+        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+    }
+    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity"):
+        assert not expression(build_jobs[job_id]["if"], context)
+    for job_id in ("runtime-image", "build", "upstream-reuse", "gate"):
+        assert expression(build_jobs[job_id]["if"], context)
+    for step in build_jobs["runtime-image"]["steps"]:
+        if step.get("id") in {"recipe", "recipe_matrix"}:
+            assert not expression(step["if"], context)
 
 
 @pytest.mark.parametrize("skip_device_tests,returncode", [("true", 0), ("false", 1)])
@@ -1427,13 +1453,15 @@ def test_consumers_require_build_or_valid_reuse(build_jobs, build, run_id, sourc
 @pytest.mark.parametrize(
     "run_id,source", [("", ""), ("123", "a" * 40), ("999", ""), ("", "a" * 40)]
 )
+@pytest.mark.parametrize("upstream_reuse_only", [False, True])
 def test_gate_executes_fail_closed_truth_table(
-    build_jobs, monkeypatch, states, run_id, source
+    build_jobs, monkeypatch, states, run_id, source, upstream_reuse_only
 ):
     step = build_jobs["gate"]["steps"][0]
     context = {
         "inputs.skip_ppu": False,
         "inputs.skip_device_tests": False,
+        "inputs.upstream_reuse_only": upstream_reuse_only,
         "inputs.existing_build_run_id": run_id,
         "inputs.wheel_source_sha": source,
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
@@ -1468,10 +1496,11 @@ def test_gate_executes_fail_closed_truth_table(
     except SystemExit as error:
         assert error.code
         passed = False
+    other_lanes = "skipped" if upstream_reuse_only else "success"
     expected = (
         states[0] == "success"
         or (states[0] == "skipped" and bool(run_id) and bool(source))
-    ) and states[1:] == ("success", "success", "success")
+    ) and states[1:] == (other_lanes, other_lanes, "success")
     assert passed is expected
 
 
@@ -3716,9 +3745,13 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     assert "github.run_attempt" in upload["with"]["name"]
     jobs = workflow("ppu-build-and-test.yaml")["jobs"]
     runtime_ok = "needs.runtime-image.result == 'success' &&"
-    assert jobs["upstream-reuse"]["if"] == jobs["pin-unit-tests"]["if"].replace(
-        runtime_ok,
-        runtime_ok + " needs.runtime-image.outputs.upstream_reuse == 'true' &&",
+    assert jobs["upstream-reuse"]["if"] == (
+        jobs["pin-unit-tests"]["if"]
+        .replace(" !inputs.upstream_reuse_only &&", "")
+        .replace(
+            runtime_ok,
+            runtime_ok + " needs.runtime-image.outputs.upstream_reuse == 'true' &&",
+        )
     )
 
 
@@ -3874,6 +3907,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"' in text
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
+    assert "python -m pytest tests/ut/test_upstream_reuse_harness.py -q" in text
     for arg in (
         "tests/upstream_reuse -q -rs -m upstream_source",
         "--require-upstream-source --strict-upstream-reuse",

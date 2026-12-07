@@ -54,6 +54,10 @@ on:
         description: JSON array of PR changed repository paths for fast_sanity selection
         type: string
         default: ""
+      upstream_reuse_only:
+        description: Require the upstream reuse lane as the only device test
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -168,6 +172,7 @@ jobs:
 
       - name: Detect Recipe Fast Sanity support
         id: recipe
+        if: ${{ !inputs.upstream_reuse_only }}
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
         run: |
@@ -193,6 +198,7 @@ jobs:
         id: recipe_matrix
         if: >-
           ${{ !inputs.skip_device_tests &&
+          !inputs.upstream_reuse_only &&
           (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
           steps.recipe.outputs.supported == 'true' }}
         env:
@@ -312,6 +318,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       (github.event_name != 'pull_request' ||
       ((((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
@@ -338,6 +345,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'false' &&
       (github.event_name != 'pull_request' ||
@@ -366,6 +374,7 @@ jobs:
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'true' &&
       needs.runtime-image.outputs.recipe_matrix != '{"include":[]}' &&
@@ -435,6 +444,7 @@ jobs:
           JOB_RESULTS: ${{ toJSON(needs) }}
           SKIP_PPU: ${{ inputs.skip_ppu }}
           SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
+          UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}
@@ -446,7 +456,8 @@ jobs:
           results = json.loads(os.environ["JOB_RESULTS"])
           for job, result in results.items():
               print(f"{job}: {result['result']}")
-          if os.environ["SKIP_PPU"] == "true":
+          upstream_reuse_only = os.environ.get("UPSTREAM_REUSE_ONLY") == "true"
+          if os.environ["SKIP_PPU"] == "true" and not upstream_reuse_only:
               unexpected = {
                   job: result["result"]
                   for job, result in results.items()
@@ -482,6 +493,11 @@ jobs:
           )
           for job in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
               result = results.get(job, {}).get("result")
+              if upstream_reuse_only:
+                  expected = "success" if job == "upstream-reuse" else "skipped"
+                  if result != expected:
+                      raise SystemExit(f"{job} must report {expected} for upstream reuse only: {result}")
+                  continue
               if skip_device_tests and result == "skipped":
                   continue
               if (
