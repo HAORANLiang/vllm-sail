@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import stat
@@ -239,23 +240,31 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
 
 
 @pytest.mark.parametrize(
-    "tier,skip",
+    "tier,skip,timeout_minutes",
     [
-        ("model_sanity", False),
-        ("model_sanity", True),
-        ("light_perf", False),
-        ("light_perf", True),
+        ("model_sanity", False, ""),
+        ("model_sanity", True, ""),
+        ("light_perf", False, ""),
+        ("light_perf", True, ""),
+        ("model_sanity", False, "195"),
+        ("model_sanity", False, "001"),
     ],
 )
-def test_nightly_worker_install_mode_dataset_and_collector(tmp_path, tier, skip):
-    import json
-
+def test_nightly_worker_install_mode_dataset_and_collector(
+    tmp_path, tier, skip, timeout_minutes
+):
     staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
     dataset = tmp_path / "data"
     gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
     gsm.mkdir(parents=True)
     (dataset / "hf_cache/hub").mkdir(parents=True)
     digest = "@sha256:" + "a" * 64
+    _write_exec(
+        bin_dir / "timeout",
+        "#!/usr/bin/env bash\nset -eu\n"
+        'test "$1 $2" = "--kill-after=15s 195m"\n'
+        'shift 2\n"$@"\nexit 124\n',
+    )
     _write_exec(
         staged / ".ppu-test-source-100-1/scripts/ci/ppu_e2e_recipe_sanity.sh",
         """#!/usr/bin/env bash
@@ -298,6 +307,7 @@ fi
         "POLICY_PATH": "policy",
         "PPU_CI_DATASET_ROOT": str(dataset),
         "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "SAIL_K8S_RECIPE_TIMEOUT_MINUTES": timeout_minutes,
     }
     result = subprocess.run(
         ["bash", str(ENTRYPOINT), "recipe-sanity"],
@@ -307,6 +317,13 @@ fi
     )
     if skip and tier == "light_perf":
         assert result.returncode != 0 and "Prebuilt Nightly requires" in result.stderr
+        return
+    if timeout_minutes == "001":
+        assert result.returncode == 2 and "must be a positive integer" in result.stderr
+        return
+    if timeout_minutes == "195":
+        assert result.returncode == 124, result.stderr
+        assert _extract_stdout_bundle(result.stdout)["results/summary.json"] == b"{}\n"
         return
     assert result.returncode == 0, result.stderr
     logs = tmp_path / "logs/worker"
@@ -378,6 +395,73 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
     mounts = out.read_text().strip().removeprefix("volumes=").split(",")
     assert len(mounts) == 4 and f"{dataset}:{dataset}:ro" not in mounts
     assert f"{snapshot}:{snapshot}:ro" in mounts
+
+
+@pytest.mark.parametrize(
+    "case", ["single", "alias", "ambiguous", "outside", "unsafe", "missing", "m890"]
+)
+def test_pr_nightly_810e_checkpoint_mount_fails_closed(tmp_path, case):
+    dataset = tmp_path.resolve() / "datasets"
+    (dataset / "hf_cache/hub").mkdir(parents=True)
+    (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        re.sub(
+            r"(?m)^dataset_root=.+$",
+            f"dataset_root='{dataset}'",
+            ENTRYPOINT.read_text(),
+            count=1,
+        )
+    )
+    catalog = ENTRYPOINT.with_name("ppu_recipe_810e_checkpoints.json")
+    script.with_name(catalog.name).write_bytes(catalog.read_bytes())
+    model = "Qwen/Qwen3.8-Flash-Next"
+    checkpoint_name = json.loads(catalog.read_text())[model]["checkpoint_name"]
+    namespace = dataset / "checkpoints/LLM/Qwen"
+    checkpoint = (
+        namespace / ("bad path" if case == "unsafe" else "v1") / checkpoint_name
+    )
+    checkpoint.parent.mkdir(parents=True)
+    if case == "outside":
+        target = tmp_path / "outside"
+        target.mkdir()
+        (target / "config.json").write_text("{}")
+        checkpoint.symlink_to(target, target_is_directory=True)
+    elif case != "missing":
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text("{}")
+    if case in {"ambiguous", "alias"}:
+        second = namespace / "v2" / checkpoint_name
+        second.parent.mkdir()
+        if case == "alias":
+            second.symlink_to(checkpoint, target_is_directory=True)
+        else:
+            second.mkdir()
+            (second / "config.json").write_text("{}")
+    out = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", str(script), "recipe-mounts"],
+        env={
+            **os.environ,
+            "PR_CANDIDATE": "true",
+            "MODEL_ID": model,
+            "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890"
+            if case == "m890"
+            else "zhenwu_810e",
+            "GITHUB_OUTPUT": str(out),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if case in {"single", "alias"}:
+        assert result.returncode == 0, result.stderr
+        mounts = out.read_text().strip().removeprefix("volumes=").split(",")
+        assert len(mounts) == 4
+        assert mounts[-1] == f"{checkpoint}:{checkpoint}:ro"
+        assert f"{dataset}:{dataset}:ro" not in mounts
+    else:
+        assert result.returncode == 2 and not out.exists()
+        assert str(tmp_path) not in result.stderr
 
 
 def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):

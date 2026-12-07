@@ -5935,9 +5935,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     ).as_posix()
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
+    hard_gated_810e_policies: set[str] = set()
 
     fast_rows: list[list[str]] = []
-    for entry, _replaces, resolved in select._recipe_entries("", "fast_sanity"):
+    for entry, _replaces, resolved in select._recipe_entries(
+        "", "fast_sanity", hardware=None
+    ):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5951,6 +5954,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             else "PR on-change"
         )
         gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
+        if pr_mode == "PR core" and resolved["hardware"] == "zhenwu_810e":
+            hard_gated_810e_policies.add(entry["key"])
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5968,7 +5973,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     nightly_rows: list[list[str]] = []
-    for entry, replaces, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, replaces, resolved in select._recipe_entries(
+        "", "model_sanity", hardware=None
+    ):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5980,6 +5987,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         gates.add("model_sanity")
         if model_sanity_has_accuracy_golden(pol_doc, resolved):
             gates.add("nightly_golden")
+            if resolved["hardware"] == "zhenwu_810e":
+                hard_gated_810e_policies.add(entry["key"])
         replaces_text = (
             ", ".join(_md_code(case_id) for case_id in replaces)
             if replaces
@@ -6088,6 +6097,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
         "",
         *_render_ci_coverage_summary(catalog_gates),
+        *(
+            [
+                "",
+                f"Zhenwu 810E has **{len(hard_gated_810e_policies)} hard-gated policies** "
+                "when counting each policy once, even if its PR and Nightly presets differ.",
+            ]
+            if hard_gated_810e_policies
+            else []
+        ),
         "",
         "## Configuration Resolution Rules",
         "",

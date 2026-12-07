@@ -116,17 +116,26 @@ def collect(root):
     _, _, _, run_id = public_context()
     legacy = keys("NOTIFY_LEGACY_MATRIX", "model")
     recipe = keys("NOTIFY_RECIPE_MATRIX", "key")
+    recipe_810e = keys("NOTIFY_RECIPE_810E_MATRIX", "key")
     legacy_jobs = {f"Accuracy {key} / Accuracy {key}": key for key in legacy}
     recipe_jobs = {
         f"Recipe model sanity & micro-E2E / Model sanity & micro-E2E {key}": key
         for key in recipe
     }
+    recipe_jobs.update(
+        {
+            f"Recipe model sanity & micro-E2E (810E) / Model sanity & micro-E2E {key}": key
+            for key in recipe_810e
+        }
+    )
     light_perf = os.environ.get("NOTIFY_LIGHT_PERF_SELECTED") == "true"
     light_perf_job = (
         "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
     )
     light_perf_key = "deepseek-v4.1-flash-light-perf"
-    selected_keys = legacy + recipe + ([light_perf_key] if light_perf else [])
+    selected_keys = (
+        legacy + recipe + recipe_810e + ([light_perf_key] if light_perf else [])
+    )
     expected_jobs = set(legacy_jobs) | set(recipe_jobs)
     if light_perf:
         expected_jobs.add(light_perf_job)

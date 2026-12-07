@@ -7,11 +7,14 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,6 +184,7 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speculative-config")
     parser.add_argument("--attention-config")
     parser.add_argument("--compilation-config")
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--no-enable-prefix-caching", action="store_true")
@@ -1024,9 +1028,9 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
         assert other + "-only" not in expected
         assert [
             entry["key"]
-            for entry in ppu_e2e_select.build_recipe_matrix("", tier, include_all=True)[
-                "include"
-            ]
+            for entry in ppu_e2e_select.build_recipe_matrix(
+                "", tier, hardware=None, include_all=True
+            )["include"]
         ] == expected
         if tier == "fast_sanity":
             expected_default = [
@@ -1041,11 +1045,155 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
             assert [
                 entry["key"]
                 for entry in ppu_e2e_select.build_recipe_matrix(
-                    "", tier, pr_default=True
+                    "", tier, hardware=None, pr_default=True
                 )["include"]
             ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
             ppu_e2e_select.build_recipe_matrix(f"{other}-only", tier)
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, field):
+    payload = {
+        "choices": [
+            {
+                "message": {"content": None, field: "6 * 7 is 42."},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"completion_tokens": 128},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *_args, **_kwargs: BytesIO(json.dumps(payload).encode()),
+    )
+    probe = {"prompt": "Compute 6 * 7.", "expected_substring": "42"}
+    result = ppu_recipe_runner._send_chat_probe(
+        port=9985, served_name="example", probe=probe
+    )
+    assert result["status"] == "pass"
+    probe["expected_substring"] = "41"
+    with pytest.raises(RuntimeError, match="missing expected substring"):
+        ppu_recipe_runner._send_chat_probe(
+            port=9985, served_name="example", probe=probe
+        )
+
+
+def test_810e_recipe_admission_and_golden_identity() -> None:
+    from tests.e2e.models._accuracy_gate import read_golden
+
+    fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity", hardware=None)[
+        "include"
+    ]
+    pr_810e = {row["key"] for row in fast if row["hardware"] == "zhenwu_810e"}
+    pr_core = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", hardware="zhenwu_810e", pr_default=True
+    )["include"]
+    core_keys = {row["key"] for row in pr_core}
+    assert core_keys == {
+        "deepseek-v4-flash-810e",
+        "deepseek-v4.1-flash-810e",
+        "minimax-m3-810e",
+        "qwen3.8-27b-810e",
+    }
+    assert len(pr_810e - core_keys) == 5
+    nightly = ppu_e2e_select.build_recipe_matrix(
+        "", "model_sanity", hardware="zhenwu_810e"
+    )["include"]
+    assert {row["key"] for row in nightly} == pr_810e - {"deepseek-v4.1-flash-810e"}
+    assert len(nightly) == 8
+    for row in nightly:
+        golden_path = (
+            ROOT
+            / "tests/e2e/models/_golden"
+            / f"accuracy_{row['golden_model_key']}_810e.json"
+        )
+        golden = read_golden(golden_path)
+        assert golden["chip"] == "810e"
+        assert golden["dataset"]["num_expected"] == 1319
+        assert golden["serving"]["config_digest"] == row["config_digest"]
+        ppu_recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
+
+    changed = ppu_e2e_select.build_recipe_matrix(
+        "",
+        "fast_sanity",
+        hardware=None,
+        changed_files=["tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml"],
+    )["include"]
+    assert {row["key"] for row in changed} == {"kimi-k2.6", "kimi-k2.6-810e"}
+
+
+@pytest.mark.parametrize(
+    "hardware,tier,cache_hit,expected_map",
+    [
+        ("zhenwu_810e", "fast_sanity", False, True),
+        ("zhenwu_810e", "model_sanity", False, True),
+        ("zhenwu_810e", "model_sanity", True, False),
+        ("zhenwu_m890", "fast_sanity", False, False),
+        ("zhenwu_810e", "light_perf", False, False),
+    ],
+)
+def test_810e_offline_assets_map(
+    tmp_path, monkeypatch, hardware, tier, cache_hit, expected_map
+):
+    class LocalEntryNotFoundError(Exception):
+        pass
+
+    def snapshot_download(*, repo_id, local_files_only):
+        assert repo_id == model and local_files_only
+        if not cache_hit:
+            raise LocalEntryNotFoundError
+
+    catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
+    model = "Qwen/Qwen3.8-Flash-Next"
+    entry = json.loads(catalog.read_text())[model]
+    checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    output = tmp_path / "assets.json"
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=snapshot_download),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError),
+    )
+    monkeypatch.setattr(sys, "argv", ["-", model, tier, str(catalog), str(output)])
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_cache"))
+    monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
+    script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()
+    cache_phase = script.split("record_phase model_cache_check", 1)[1]
+    code = cache_phase.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    if cache_hit or expected_map:
+        exec(code, {})
+    else:
+        with pytest.raises(LocalEntryNotFoundError):
+            exec(code, {})
+    if expected_map:
+        assert json.loads(output.read_text()) == {
+            entry["asset"]: str(checkpoint.resolve())
+        }
+    else:
+        assert not output.exists()
+
+
+def test_dual_board_selector_applies_per_board_device_budget(monkeypatch):
+    monkeypatch.setitem(
+        ppu_e2e_select.SINGLE_NODE_MAX_DEVICES_BY_HARDWARE, "zhenwu_810e", 1
+    )
+    rows = ppu_e2e_select.build_recipe_matrix("", "fast_sanity", hardware=None)[
+        "include"
+    ]
+    assert {row["key"] for row in rows if row["hardware"] == "zhenwu_810e"} == {
+        "qwen3.8-27b-810e"
+    }
+    assert any(
+        row["hardware"] == "zhenwu_m890" and row["ppu_count"] == 8 for row in rows
+    )
 
 
 def test_qwen_fast_sanity_is_selected_at_tp2() -> None:
@@ -3564,7 +3712,7 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 
     # Positive control: selecting with hardware='zhenwu_810e' returns the 810E policy
     selected_810e = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", hardware="zhenwu_810e"
+        "glm-5.3-810e", "fast_sanity", hardware="zhenwu_810e"
     )["include"]
     assert [item["key"] for item in selected_810e] == ["glm-5.3-810e"]
     assert selected_810e[0]["ppu_count"] == 16
@@ -3595,6 +3743,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("default", "prefill", "zhenwu_810e"),
         ("tp1", None, "zhenwu_m890"),
     ]
     no_override_bf16 = copy.deepcopy(qwen_doc)
@@ -3715,6 +3864,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         )
 
     pinned_only = copy.deepcopy(qwen_doc)
+    pinned_only.pop("presets")
     pinned_only["variants"]["default"]["hardware"] = "zhenwu_m890"
     pinned_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned_only), encoding="utf-8")
@@ -8493,7 +8643,7 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
             yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
         )
         report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
-        assert report["checked_combinations"] == 2
+        assert report["checked_combinations"] == 3
 
 
 def test_diff_reports_historical_base_noop_long_context_deletions(
@@ -8598,3 +8748,230 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
     )
     policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+
+@pytest.mark.parametrize("policy_slug", ["minimax-m3", "minimax-m3-810e"])
+@pytest.mark.parametrize("sigterm_phase", ["launch_return", "readiness", "cleanup"])
+def test_runner_sigterm_stops_start_new_session_server_process_group(
+    tmp_path: Path, policy_slug: str, sigterm_phase: str
+) -> None:
+    """First SIGTERM during launch return, readiness, or cleanup must kill and reap detached servers."""
+    pids_file = tmp_path / "server_pids.json"
+    ready_file = tmp_path / "server_pids.ready"
+    cleanup_file = tmp_path / "server_pids.cleanup"
+    results_dir = tmp_path / "results"
+    gsm8k_dir = tmp_path / "gsm8k"
+    gsm8k_dir.mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import signal
+            import subprocess
+            import sys
+            import time
+            from pathlib import Path
+            from unittest.mock import patch
+
+            sys.path.insert(0, str(Path(sys.argv[1]) / "scripts" / "ci"))
+            sys.path.insert(0, sys.argv[1])
+            import ppu_recipe_runner as runner
+
+            pids_file = Path(sys.argv[2])
+            results_dir = Path(sys.argv[3])
+            mode, sigterm_phase, policy_slug = sys.argv[4:7]
+            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            policy = Path(sys.argv[1]) / "tests/ppu/policy/models" / (policy_slug + ".yaml")
+            ready_file = pids_file.with_suffix(".ready")
+            cleanup_file = pids_file.with_suffix(".cleanup")
+            server_proc = None
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+            # Launch a real start_new_session=True leader + worker that ignores SIGTERM
+            # so cleanup must reach os.killpg(pgid, SIGKILL) well within timeout grace.
+            server_code = (
+                "import json, os, signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print(os.getpid(), flush=True); time.sleep(60)'], stdout=subprocess.PIPE, text=True); "
+                "assert int(child.stdout.readline()) == child.pid; "
+                "open(sys.argv[1], 'w').write(json.dumps({'leader': os.getpid(), 'child': child.pid})); "
+                "time.sleep(60)"
+            )
+
+            def fake_launch(resolved, **_kwargs):
+                global server_proc
+                expected_hardware = "zhenwu_810e" if policy_slug.endswith("810e") else "zhenwu_m890"
+                assert resolved["hardware"] == expected_hardware
+                server_proc = subprocess.Popen(
+                    [sys.executable, "-c", server_code, str(pids_file)],
+                    start_new_session=True,
+                )
+                if sigterm_phase == "launch_return":
+                    deadline = time.monotonic() + 10
+                    while not pids_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    assert pids_file.exists(), "server did not start"
+                    ready_file.write_text("launch_return")
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return server_proc
+
+            def fake_wait(*_args, **_kwargs):
+                deadline = time.monotonic() + 10
+                while not pids_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert pids_file.exists(), "server did not start"
+                ready_file.write_text("ready")
+                if sigterm_phase == "readiness":
+                    time.sleep(60)
+                elif mode == "model_sanity":
+                    raise RuntimeError("synthetic readiness failure")
+                # Fast sanity takes its successful return into the same finally.
+                return 0.1
+
+            real_stop = runner._stop_server
+
+            def observe_stop(proc, *, grace_s=30.0, **kwargs):
+                real_wait = proc.wait
+
+                def observe_wait(*args, **kw):
+                    if not cleanup_file.exists():
+                        cleanup_file.write_text(str(grace_s))
+                    return real_wait(*args, **kw)
+
+                # Observe the real cleanup wait, never replace or shorten it.
+                with patch.object(proc, "wait", side_effect=observe_wait):
+                    return real_stop(proc, grace_s=grace_s, **kwargs)
+
+            os.environ["GSM8K_DATASET_PATH"] = str(Path(sys.argv[3]).parent / "gsm8k")
+            try:
+                with (
+                    patch.object(runner, "_launch_resolved_server", side_effect=fake_launch),
+                    patch.object(runner, "_wait_server_ready", side_effect=fake_wait),
+                    patch.object(runner, "_stop_server", side_effect=observe_stop),
+                    patch.object(runner, "_send_chat_probe", return_value={"status": "pass", "elapsed_s": 0.1}),
+                ):
+                    if mode == "model_sanity":
+                        runner.run_model_sanity(
+                            recipe_path=recipe,
+                            policy_path=policy,
+                            results_dir=results_dir,
+                            parser_mode="skip",
+                        )
+                    else:
+                        runner.run_fast_sanity(
+                            recipe_path=recipe,
+                            policy_path=policy,
+                            results_dir=results_dir,
+                            parser_mode="skip",
+                            layer_mode="full",
+                        )
+            except SystemExit as exc:
+                assert exc.code == 143
+                assert signal.getsignal(signal.SIGTERM) is previous_sigterm
+                assert server_proc.returncode == -signal.SIGKILL, "leader not reaped"
+                raise
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    for mode in ("model_sanity", "fast_sanity"):
+        for marker in (pids_file, ready_file, cleanup_file):
+            marker.unlink(missing_ok=True)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(driver),
+                str(ROOT),
+                str(pids_file),
+                str(results_dir),
+                mode,
+                sigterm_phase,
+                policy_slug,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        pids: dict[str, int] | None = None
+        try:
+            deadline = time.monotonic() + 15
+            marker = cleanup_file if sigterm_phase == "cleanup" else ready_file
+            while not marker.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.05)
+            assert marker.exists(), f"{mode}: {sigterm_phase} did not start"
+            pids = json.loads(pids_file.read_text(encoding="utf-8"))
+            if sigterm_phase == "cleanup":
+                assert float(cleanup_file.read_text()) == 30.0
+                # Let the observed wait enter its blocking call before the FIRST SIGTERM.
+                time.sleep(0.2)
+            t0 = time.monotonic()
+            if sigterm_phase != "launch_return":
+                proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=14)
+            elapsed = time.monotonic() - t0
+            assert rc == 143, (
+                f"{mode}: expected exit 143, got {rc}; {proc.communicate()[1]}"
+            )
+            assert elapsed < 12.0, (
+                f"{mode}: cleanup exceeded timeout grace ({elapsed:.2f}s)"
+            )
+            assert elapsed < 6.5, (
+                f"{mode}: five-second cleanup cap missed ({elapsed:.2f}s)"
+            )
+            for role, pid in pids.items():
+                alive = True
+                check_deadline = time.monotonic() + 2.0
+                while time.monotonic() < check_deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                assert not alive, f"{mode}: {role} pid {pid} survived SIGTERM cleanup"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if pids is not None:
+                for pid in pids.values():
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
+@pytest.mark.parametrize("during_cleanup", [False, True])
+def test_sigterm_cleanup_guard_restores_previous_handler_on_signal(
+    during_cleanup,
+) -> None:
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as caught:
+        with ppu_recipe_runner._sigterm_cleanup_guard() as state:
+            state["cleaning_up"] = during_cleanup
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert during_cleanup and state["terminated"]
+            # Repeated SIGTERM must also leave cleanup uninterrupted.
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert caught.value.code == 143
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_sigterm_cleanup_guard_restores_previous_handler_on_normal_exit() -> None:
+    """Normal control: handler is restored after normal completion and exceptions."""
+    prev = signal.getsignal(signal.SIGTERM)
+    with ppu_recipe_runner._sigterm_cleanup_guard() as state:
+        assert state["terminated"] is False
+        assert signal.getsignal(signal.SIGTERM) is not prev
+    assert signal.getsignal(signal.SIGTERM) is prev
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with ppu_recipe_runner._sigterm_cleanup_guard():
+            raise RuntimeError("boom")
+    assert signal.getsignal(signal.SIGTERM) is prev

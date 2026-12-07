@@ -340,15 +340,6 @@ def _recipe_entries(
         raise ValueError(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
-    eff_max_devices = (
-        max_devices
-        if max_devices is not None
-        else (
-            SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(hardware)
-            if hardware is not None
-            else None
-        )
-    )
     selected_keys = requested if requested else list(by_slug)
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
@@ -365,6 +356,11 @@ def _recipe_entries(
         rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         resolved = ppu_recipe.resolve_recipe(
             rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        )
+        eff_max_devices = (
+            max_devices
+            if max_devices is not None
+            else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
         )
         incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
             resolved, hardware=hardware, max_devices=eff_max_devices

@@ -564,7 +564,16 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     )
     assert "secrets" not in build_job
     for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
-        assert "image" not in pipeline["jobs"][job]["with"]
+        assert not {"image", "runtime_image"} & pipeline["jobs"][job]["with"].keys()
+    fast_inputs = yaml.safe_load(
+        (WORKFLOW.parent / "_ppu-recipe-fast-sanity.yaml").read_text()
+    )[True]["workflow_call"]["inputs"]
+    assert fast_inputs["hardware"] == {
+        "description": "Hardware target for the recipe matrix",
+        "type": "string",
+        "default": "zhenwu_m890",
+    }
+    assert not {"tier", "runtime_image", "skip_wheel_build"} & fast_inputs.keys()
     for name in (
         "_ppu-pin-ut.yaml",
         "_ppu-model-tests.yaml",

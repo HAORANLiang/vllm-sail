@@ -64,7 +64,7 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-model-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id || github.run_id }}-${{ inputs.models }}
+  group: recipe-model-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id || github.run_id }}-${{ inputs.models }}-${{ inputs.hardware }}-${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
   cancel-in-progress: false
 
 jobs:
@@ -317,6 +317,7 @@ jobs:
         env:
           PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
           PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           MODEL_ID: ${{ matrix.model.model_id }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
@@ -346,19 +347,21 @@ jobs:
           RECIPE_PATH: ${{ matrix.model.recipe_path }}
           POLICY_PATH: ${{ matrix.model.policy_path }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          VARIANT: ${{ matrix.model.variant || '' }}
           PRESET: ${{ matrix.model.preset || '' }}
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
+          SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && '195' || '110') || '' }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: ${{ matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: 210
-          execution_timeout_minutes: 120
+          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 120 || 210 }}
+          execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 210 || 120 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none

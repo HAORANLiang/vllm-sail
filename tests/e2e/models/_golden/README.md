@@ -227,17 +227,19 @@ as it did.
 
 ## Nightly CI
 
-`ppu-accuracy-nightly.yaml` runs every accuracy **case** once a night against
-the wheels of the newest successful PPU CI build. The checkout inside the
-runtime container is read-only, so `scripts/ci/ppu_e2e_accuracy.sh` copies
-every `accuracy_*.json` from this directory into the writable results tree
-before evaluating (`GOLDEN_SEED_DIR`, default
-`/source/tests/e2e/models/_golden`). Consequences:
+`ppu-accuracy-nightly.yaml` builds wheels for the selected source revision.
+Recipe `model_sanity` reads committed goldens from this directory. The legacy
+accuracy runner copies `accuracy_*.json` to its writable results directory
+from `GOLDEN_SEED_DIR` (default `/source/tests/e2e/models/_golden`).
 
-* A checkpoint with a committed golden here **is** gated on the band.
-* A checkpoint without one reports `created`, uploads
-  `accuracy_<model>_<chip>.pending-review.json` inside the run's
-  `ppu-accuracy-<case_id>-*` artifact, and only enforces `score >= threshold`.
+* A checkpoint with a committed golden is gated on its accuracy band.
+* A legacy accuracy case without a golden reports `created`, uploads
+  `accuracy_<model>_<chip>.pending-review.json` in its `ppu-accuracy-<case_id>-*`
+  artifact, and enforces the score threshold.
+* A Zhenwu 810E Recipe case without a golden retains `gsm8k.pending-review.json`
+  after a full per-question capture above the score floor. Its accuracy gate
+  reports failure until the candidate is reviewed and promoted. The case still
+  records the micro-E2E verdict separately.
 
 Several cases sharing one checkpoint therefore produce one golden candidate
 per case but gate against the single baseline for that checkpoint; import the
@@ -247,9 +249,9 @@ the next run.
 Promotion stays a human step: review the pending artifact, commit it here as
 `accuracy_<model>_<chip>.json`, and the next run gates against it.
 
-`chip` is whatever device the nightly runner exposes, not the catalog `board`
-field: the lane runs on the self-hosted `8-ppu-m890p` runner, so
-`deepseek_v4_int8` is currently captured against the ZW-M890P int8 path.
+The `chip` field identifies the device exposed to the Nightly runtime. The
+Recipe lanes select Zhenwu M890 and Zhenwu 810E separately and use one golden
+per checkpoint and chip.
 
 ## Capturing / refreshing
 
@@ -301,10 +303,22 @@ first run cannot silently become the baseline. Promote it by either:
 property of the weight or of the golden: a case may switch to DP+EP or
 another TP without touching its baseline.
 
-`deepseek_v4_int8` is listed as `890p` because the nightly lane runs on the
-`8-ppu-m890p` runner even though its catalog `board` is `OAM-810E`. A run on a
-real 810E host looks for `accuracy_deepseek_v4_int8_810e.json`, finds none,
-and gates on the threshold instead of the wrong board's band.
+The `deepseek_v4_int8` entry above covers the legacy Zhenwu M890 run. The
+810E Recipe uses `accuracy_deepseek_v4_int8_810e.json` for the same checkpoint.
+
+The following Zhenwu 810E baselines were promoted from the reviewed full
+1,319-question GSM8K captures in [Nightly run 47649088278](https://github.com/vllm-project/vllm-sail/actions/runs/47649088278):
+
+| Golden file | Measured accuracy |
+| --- | ---: |
+| `accuracy_deepseek_v4_int8_810e.json` | 0.9689 |
+| `accuracy_kimi-k2.6-w4a8-int8_810e.json` | 0.9757 |
+| `accuracy_minimax-m3-w8a8-int8_810e.json` | 0.9735 |
+| `accuracy_minimax-m3.1-flash-w8a8-int8_810e.json` | 0.9704 |
+| `accuracy_qwen3.8-27b_810e.json` | 0.9735 |
+| `accuracy_qwen3.8-flash-next-bf16-810e_810e.json` | 0.9750 |
+| `accuracy_qwen3_5_397b_a17b_w8a8_int8_810e.json` | 0.9689 |
+| `accuracy_step-5-preview-w8a8-int8_810e.json` | 0.9712 |
 
 The `glm_5_3_flash_mxfp4` golden comes from the full 1,319-question
 [GSM8K capture on Zhenwu M890 TP2](https://github.com/vllm-project/vllm-sail/actions/runs/44549040525).

@@ -16,9 +16,56 @@ if [[ "$mode" == recipe-mounts ]]; then
         [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
         model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
         rev=''
-        if ! { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null ||
-            [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]] || ! snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) ||
-            [[ ! -d "$snapshot" || ! -d "$gsm" || ! -d "$hf_home" ]]; then
+        if [[ ! -d "$gsm" || ! -d "$hf_home" ]]; then
+            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            exit 2
+        fi
+        if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
+            [[ "$rev" =~ ^[0-9a-f]{40}$ ]] && snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
+            [[ -d "$snapshot" ]]; then
+            :
+        elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
+            SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+            if ! snapshot=$(python3 -I -B - "$MODEL_ID" "${dataset_root}/checkpoints" "${SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+model_id, checkpoint_root, catalog_path = sys.argv[1:]
+try:
+    root = Path(checkpoint_root).resolve(strict=True)
+    entry = json.loads(Path(catalog_path).read_text(encoding="utf-8"))[model_id]
+    if "path" in entry:
+        candidates = [root / entry["path"]]
+    else:
+        namespace = root / "LLM" / model_id.split("/", 1)[0]
+        candidates = namespace.glob(f"*/{entry['checkpoint_name']}")
+    matches = set()
+    for candidate in candidates:
+        path = candidate.resolve()
+        config = path / "config.json"
+        if (
+            root in path.parents and path.is_dir() and config.is_file()
+            and os.access(config, os.R_OK)
+            and root in config.resolve().parents
+        ):
+            matches.add(path)
+    if len(matches) != 1:
+        raise ValueError
+    (path,) = matches
+    if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(path)):
+        raise ValueError
+except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+    sys.exit(2)
+print(path)
+PY
+            ) || [[ "$snapshot" != "$dataset_root/checkpoints/"* ]]; then
+                echo 'Cannot resolve scoped 810E checkpoint mount on the orchestration runner' >&2
+                exit 2
+            fi
+        else
             echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
             exit 2
         fi
@@ -547,7 +594,16 @@ PY
         export PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
         export RESULTS_DIR="${artifacts_dir}"
         export VLLM_PORT="${VLLM_PORT:-9985}"
-        bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh"
+        recipe_command=(bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh")
+        if [[ -n "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES:-}" ]]; then
+            if [[ ! "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+                echo "SAIL_K8S_RECIPE_TIMEOUT_MINUTES must be a positive integer" >&2
+                exit 2
+            fi
+            # Keep the artifact packer outside the workload's signal group.
+            recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
+        fi
+        "${recipe_command[@]}"
         ;;
     model-test)
         MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}
