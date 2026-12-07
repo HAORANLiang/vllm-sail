@@ -6647,3 +6647,89 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
         )
         is True
     )
+
+
+def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    runtime = next(s for s in steps if s.get("id") == "runtime")
+    ws = tmp_path / "workspace"
+    runner_tmp = tmp_path / "runner-temp"
+    gh_out = tmp_path / "github-output"
+    ws.mkdir()
+    runner_tmp.mkdir()
+    gh_out.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", runtime["run"]],
+        env={
+            **os.environ,
+            "GITHUB_WORKSPACE": str(ws),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_RUN_ID": "91234",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "BUILD_RUN_ID": "91234",
+            "PR_MODE": "false",
+            "SKIP_WHEEL_BUILD": "false",
+            "READY_EPOCH": "0",
+            "TMPDIR": str(runner_tmp),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    outputs = dict(
+        line.split("=", 1)
+        for line in gh_out.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    masked = {
+        line.removeprefix("::add-mask::")
+        for line in res.stdout.splitlines()
+        if line.startswith("::add-mask::")
+    }
+    for key in (
+        "log_dir",
+        "art_nonce",
+        "artifacts",
+        "public",
+        "source",
+        "trusted",
+        "wheels",
+    ):
+        assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
+
+    # Failure counterexample: wheels mask must be emitted BEFORE mkdir -p "$wheels"
+    # so a mkdir failure cannot leak the unmasked private directory path to stderr.
+    blocked_ws = tmp_path / "blocked-workspace"
+    blocked_ws.mkdir()
+    blocked_wheels = blocked_ws / ".ppu-recipe-wheels-91234-2"
+    blocked_wheels.write_text("file blocking mkdir -p", encoding="utf-8")
+    gh_out_fail = tmp_path / "github-output-fail"
+    gh_out_fail.write_text("", encoding="utf-8")
+    fail_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", runtime["run"]],
+        env={
+            **os.environ,
+            "GITHUB_WORKSPACE": str(blocked_ws),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(gh_out_fail),
+            "GITHUB_RUN_ID": "91234",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "BUILD_RUN_ID": "91234",
+            "PR_MODE": "false",
+            "SKIP_WHEEL_BUILD": "false",
+            "READY_EPOCH": "0",
+            "TMPDIR": str(runner_tmp),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    fail_masked = {
+        line.removeprefix("::add-mask::")
+        for line in fail_res.stdout.splitlines()
+        if line.startswith("::add-mask::")
+    }
+    assert str(blocked_wheels) in fail_masked
+    assert str(blocked_wheels) in fail_res.stderr

@@ -225,6 +225,7 @@ jobs:
           trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
           wheels_rel=".ppu-recipe-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
+          printf '::add-mask::%s\n' "$artifacts" "$public" "$source" "$trusted" "$wheels"
           mkdir -p "${wheels}"
           {
             printf 'log_dir=%s\n' "$log_dir"
