@@ -244,61 +244,24 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")
     publish_step = next(step for step in steps if step.get("id") == "publish")
-    for step in (runtime_step, retain_step, publish_step):
+    for step in (retain_step, publish_step):
         assert step["env"]["TRUSTED_CI_DIR"] == "${{ steps.runtime.outputs.trusted }}"
-
-    # 1. Verify Actions control env is stripped before executing the wrapper,
-    #    while legitimate runtime env vars pass through.
-    trusted_dir = tmp_path / "trusted"
-    candidate_dir = tmp_path / "candidate"
-    (trusted_dir / "scripts/ci").mkdir(parents=True)
-    (candidate_dir / "scripts/ci").mkdir(parents=True)
-    (candidate_dir / "scripts/ci/ppu_runtime_container.sh").write_text(
-        "echo CANDIDATE_WRAPPER_EXECUTED >&2; exit 99\n"
+    assert (
+        runtime_step["env"]["SAIL_K8S_TRUSTED_REL"]
+        == "${{ steps.runtime.outputs.trusted_rel }}"
     )
-    probe_out = tmp_path / "env-probe.json"
-    (trusted_dir / "scripts/ci/ppu_runtime_container.sh").write_text(
-        "python3 - <<'PY'\n"
-        "import json, os\n"
-        f"open({str(probe_out)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
-        "PY\n"
+    assert (
+        runtime_step["with"]["command"]
+        == 'bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity\n'
+    )
+    assert "secrets." not in str(runtime_step)
+    assert not any(
+        key.startswith(("ACTIONS_", "GITHUB_", "RUNNER_"))
+        for key in runtime_step["env"]
     )
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", runtime_step["run"]],
-        env={
-            **os.environ,
-            "TRUSTED_CI_DIR": str(trusted_dir),
-            "PPU_CI_SOURCE_DIR": str(candidate_dir),
-            "PPU_CI_ARTIFACT_DIR": str(artifacts),
-            "MODEL_ID": "test/model",
-            "GITHUB_RUN_ID": "900",
-            "GITHUB_RUN_ATTEMPT": "2",
-            "ACTIONS_RUNTIME_TOKEN": "synthetic-actions-token",
-            "GITHUB_TOKEN": "synthetic-gh-token",
-            "GITHUB_OUTPUT": str(tmp_path / "gh-output"),
-            "GITHUB_ENV": str(tmp_path / "gh-env"),
-            "GITHUB_PATH": str(tmp_path / "gh-path"),
-            "GITHUB_STEP_SUMMARY": str(tmp_path / "gh-summary"),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    seen_env = json.loads(probe_out.read_text())
-    for forbidden in (
-        "ACTIONS_RUNTIME_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_OUTPUT",
-        "GITHUB_ENV",
-        "GITHUB_PATH",
-        "GITHUB_STEP_SUMMARY",
-    ):
-        assert forbidden not in seen_env
-    assert seen_env["MODEL_ID"] == "test/model"
-    assert seen_env["GITHUB_RUN_ID"] == "900"
-    assert seen_env["GITHUB_RUN_ATTEMPT"] == "2"
+    candidate_dir = tmp_path / "candidate"
 
     # 2. Verify publish step allowlists diagnostics output before stdout,
     #    summary.json, and GITHUB_STEP_SUMMARY (adversarial + normal control).
@@ -349,13 +312,6 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
 def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_host(
     tmp_path,
 ):
-    recipe = yaml.safe_load(
-        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
-    )
-    runtime_step = next(
-        step for step in recipe["jobs"]["sanity"]["steps"] if step.get("id") == "recipe"
-    )
-
     # Set up trusted checkout with the real ppu_runtime_container.sh and a
     # recording trusted ppu_runtime_image.sh.
     trusted_dir = tmp_path / "trusted"
@@ -431,7 +387,11 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
     (fake_bin / "docker").chmod(0o755)
 
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", runtime_step["run"]],
+        [
+            "bash",
+            str(trusted_dir / "scripts/ci/ppu_runtime_container.sh"),
+            "recipe-sanity",
+        ],
         env={
             **os.environ,
             "PATH": os.pathsep.join((str(fake_bin), os.environ["PATH"])),
@@ -463,7 +423,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
     assert not candidate_marker.exists(), (
         "Candidate ppu_runtime_image.sh must never execute on the host"
     )
-    assert result.returncode == 0, (artifacts_dir / "launcher.log").read_text()
+    assert result.returncode == 0, result.stderr
     assert trusted_marker.is_file()
     assert (artifacts_dir / "runtime-image-id.txt").read_text().strip() == image_id
     assert f"source={candidate_dir.resolve()},target=/source,readonly" in (

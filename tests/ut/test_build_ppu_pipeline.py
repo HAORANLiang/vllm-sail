@@ -495,6 +495,24 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             if step.get("name") == "Set the CI runtime image"
         )
         if name in trusted_checkout_workflows:
+            if name == "_ppu-recipe-model-sanity.yaml":
+                assert set_image["id"] == "runtime-image"
+                assert (
+                    'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image'
+                    in set_image["run"]
+                )
+                assert (
+                    set_image["env"]["TRUSTED_DIR"]
+                    == "${{ steps.runtime.outputs.trusted }}"
+                )
+                assert any(
+                    s.get("with", {}).get("ref") == "${{ github.sha }}"
+                    and s["with"].get("path")
+                    == "${{ steps.runtime.outputs.trusted_rel }}"
+                    and s["with"].get("persist-credentials") is False
+                    for s in job_with_image["steps"]
+                )
+                continue
             assert set_image["if"] == "github.event_name != 'pull_request'"
             trusted_checkout = next(
                 step

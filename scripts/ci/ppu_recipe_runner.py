@@ -1163,40 +1163,77 @@ def run_model_sanity(
             subset=dataset_spec["subset_list"][0],
         )
 
+        chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
         golden_file = (
             REPO_ROOT
             / "tests"
             / "e2e"
             / "models"
             / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
+            / accuracy_gate.golden_filename(resolved["golden_model_key"], chip)
         )
-        golden = accuracy_gate.read_golden(golden_file)
-        ok_id, id_err = accuracy_gate.check_golden_identity(
-            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
+        golden = (
+            None if not golden_file.exists() else accuracy_gate.read_golden(golden_file)
         )
-        ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
-        ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
-        ok_dataset = all(
-            golden["dataset"].get(key) == dataset_spec[key]
-            for key in (
-                "subset_list",
-                "few_shot_num",
-                "few_shot_random",
-                "num_expected",
+        if golden is None:
+            acc_ok = False
+            above_floor, floor_error = accuracy_gate.check_score_threshold(score)
+            acc_error = floor_error or "Accuracy golden requires review"
+            if (
+                above_floor
+                and num == dataset_spec["num_expected"]
+                and per_q_info["status"] == "baseline_established"
+            ):
+                candidate = accuracy_gate.build_accuracy_golden(
+                    model_key=resolved["golden_model_key"],
+                    chip=chip,
+                    checkpoint=resolved["hf_model_id"],
+                    evalscope_version=importlib.metadata.version("evalscope"),
+                    dataset_cfg={
+                        **dataset_options,
+                        "dataset_id": eval_stage["dataset"],
+                        "num_expected": num,
+                    },
+                    serving_cfg={
+                        "ppu_count": resolved["ppu_count"],
+                        "config_digest": resolved["config_digest"],
+                        "preset": resolved["preset"],
+                        "variant": resolved["variant"],
+                    },
+                    generation_cfg=gen_cfg,
+                    score=score,
+                    score_num=round(score * num),
+                )
+                redact_and_verify_public_payload(candidate, allow_loopback=False)
+                accuracy_gate.write_golden(
+                    candidate, results_dir / "gsm8k.pending-review.json"
+                )
+        else:
+            ok_id, id_err = accuracy_gate.check_golden_identity(
+                golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
             )
-        )
-        acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
-        acc_error = (
-            id_err
-            or cfg_err
-            or acc_err
-            or (
-                None
-                if ok_dataset
-                else "Dataset sampling contract does not match golden"
+            ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
+            ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
+            ok_dataset = all(
+                golden["dataset"].get(key) == dataset_spec[key]
+                for key in (
+                    "subset_list",
+                    "few_shot_num",
+                    "few_shot_random",
+                    "num_expected",
+                )
             )
-        )
+            acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
+            acc_error = (
+                id_err
+                or cfg_err
+                or acc_err
+                or (
+                    None
+                    if ok_dataset
+                    else "Dataset sampling contract does not match golden"
+                )
+            )
 
         # 3. Drain & clear prefix cache on the SAME server before bench
         reset_before_bench = _drain_and_reset_cache(port)
@@ -1261,8 +1298,10 @@ def run_model_sanity(
             result["status"] == "pass" for result in bench_results.values()
         )
 
-        golden_score = float(golden["score"])
-        minimum_score, maximum_score = accuracy_gate.golden_score_bounds(golden)
+        golden_score = float(golden["score"]) if golden else None
+        minimum_score, maximum_score = (
+            accuracy_gate.golden_score_bounds(golden) if golden else (None, None)
+        )
         summary = {
             "tier": "model_sanity",
             "model_id": policy["model_id"],
@@ -1290,11 +1329,13 @@ def run_model_sanity(
             "accuracy": {
                 "score": score,
                 "num": num,
-                "expected_num": golden["dataset"].get("num_expected"),
+                "expected_num": dataset_spec["num_expected"],
                 "golden_score": golden_score,
                 "minimum_score": minimum_score,
                 "maximum_score": maximum_score,
-                "delta": round(score - golden_score, 6),
+                "delta": round(score - golden_score, 6)
+                if golden_score is not None
+                else None,
                 "within_band": acc_ok,
                 "error": acc_error,
                 "per_question": per_q_info,

@@ -2045,8 +2045,13 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         context["steps.publish-light-perf.outputs.status"] = status
         assert expression(upload["if"], context)
         assert expression(gate["if"], context) == (status == "fail")
-    assert expression(job["timeout-minutes"], {"inputs.light_perf": True}) == 60
-    assert expression(job["timeout-minutes"], {"inputs.light_perf": False}) == 240
+    worker = next(s for s in steps if s.get("id") == "recipe")["with"]
+    assert 180 <= worker["timeout_minutes"] <= 240
+    assert 90 <= worker["execution_timeout_minutes"] <= 120
+    assert (
+        job["timeout-minutes"]
+        > worker["timeout_minutes"] + worker["execution_timeout_minutes"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -2580,7 +2585,10 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         assert (
             expression(acc_run["env"]["PPU_CI_WHEEL_SOURCE_SHA"], expr_ctx) == exp_sha
         )
-        assert expression(rec_run["env"]["PPU_CI_WHEELS_DIR"], expr_ctx) == exp_wheels
+        download = next(
+            s for s in rec_leaf if s.get("uses") == "actions/download-artifact@v4"
+        )
+        assert expression(download["if"], expr_ctx) is (not skip)
         assert (
             expression(rec_run["env"]["PPU_CI_WHEEL_SOURCE_SHA"], expr_ctx) == exp_sha
         )
@@ -2656,7 +2664,20 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     # and passes that single digest to every legacy and Recipe model job.
     resolve_job = jobs["resolve-image"]
     assert resolve_job["needs"] == "select"
-    assert resolve_job["runs-on"] == "8-ppu-m890p"
+    assert resolve_job["runs-on"] == "sail-cluster"
+    assert resolve_job["container"] == {
+        "image": "ghcr.io/actions/actions-runner:latest"
+    }
+    assert resolve_job["defaults"]["run"]["shell"] == "bash"
+    assert resolve_job["outputs"] == {
+        "image_digest": "${{ steps.resolve.outputs.image_digest }}"
+    }
+    tools = next(
+        s
+        for s in resolve_job["steps"]
+        if s.get("uses", "").startswith("actions/setup-python@")
+    )
+    assert tools["with"]["python-version"] == "3.11"
     resolve_checkout = checkouts(resolve_job)[0]
     assert resolve_checkout["with"]["ref"] == "${{ github.sha }}"
     assert resolve_checkout["with"]["sparse-checkout"] == "scripts/ci"
@@ -2674,14 +2695,24 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         assert bool(expression(resolve_job["if"], ctx)) is expected
 
     pin_step = next(s for s in resolve_job["steps"] if s.get("id") == "resolve")
+    assert (
+        pin_step["env"]["PPU_CI_RUNTIME_VERSION"]
+        == "${{ needs.select.outputs.version }}"
+    )
+    assert (
+        pin_step["env"]["PPU_CI_RUNTIME_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
+    )
+    assert "--resolve-image --github-output" in pin_step["run"]
+    assert "ppu_runtime_image.sh" not in pin_step["run"]
+    assert "docker" not in pin_step["run"]
+    assert not any("cluster-run" in s.get("uses", "") for s in resolve_job["steps"])
     fake_trusted = tmp_path / "trusted"
     (fake_trusted / "scripts/ci").mkdir(parents=True)
     expected_digest = "sha256:" + "f" * 64
-    (fake_trusted / "scripts/ci/ppu_runtime_image.sh").write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'printf "@{expected_digest}\\n" >"${{PPU_CI_RUNTIME_DIGEST_OUT:?}}"\n'
-        f'printf "sha256:{"1" * 64}\\n"\n',
+    (fake_trusted / "scripts/ci/ppu_ci_images.py").write_text(
+        "import os, pathlib, sys\n"
+        "assert sys.argv[1:] == ['--resolve-image', '--github-output', os.environ['GITHUB_OUTPUT']]\n"
+        f"pathlib.Path(os.environ['GITHUB_OUTPUT']).write_text('image_digest={expected_digest}\\n')\n",
         encoding="utf-8",
     )
     gh_out = tmp_path / "resolve-output"
@@ -3011,7 +3042,12 @@ def test_recipe_retention_and_publication(
     )
     assert upload["with"]["path"] == "${{ steps.runtime.outputs.public }}/summary.json"
     assert steps.index(runtime) < steps.index(retain) < steps.index(publish)
-    assert retain["if"] == "always() && steps.runtime.outcome == 'success'"
+    assert "steps.runtime.outcome == 'success'" in retain["if"]
+    if tier == "model_sanity":
+        assert (
+            "steps.verify-trusted.outcome == 'success'" in retain["if"]
+            and "steps.tools.outcome == 'success'" in retain["if"]
+        )
     if tier == "model_sanity":
         light_perf = config[True]["workflow_call"]["inputs"]["light_perf"]
         assert light_perf["type"] == "boolean"
@@ -3096,98 +3132,76 @@ def test_recipe_retention_and_publication(
             "private": str(retention_root),
         }
 
-    if leaf_name == "_ppu-recipe-fast-sanity.yaml":
-        assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
-        assert runtime["with"]["namespace"] == "ppu-sched"
-        assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
-        assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
-        collect = next(
-            step
-            for step in steps
-            if step.get("name") == "Collect and validate K8s pod artifacts"
-        )
-        assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
-        import base64
-        import io
-        import tarfile
+    assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
+    assert runtime["with"]["namespace"] == "ppu-sched"
+    assert "ZW-M890P" in runtime["with"]["node_selector"]
+    assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    collect = next(
+        step
+        for step in steps
+        if step.get("name") == "Collect and validate K8s pod artifacts"
+    )
+    assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
+    import base64
+    import io
+    import tarfile
 
-        buf = io.BytesIO()
-        files_to_pack = {
-            "results/summary.json": (json.dumps(private_summary) + "\n").encode(
-                "utf-8"
-            ),
-            "provenance.json": b"private provenance",
-        }
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for rel_name, payload in files_to_pack.items():
-                ti = tarfile.TarInfo(name=rel_name)
-                ti.size = len(payload)
-                ti.mode = 0o600
-                tf.addfile(ti, io.BytesIO(payload))
-        raw_tar = buf.getvalue()
-        nonce = "0123456789abcdef0123456789abcdef"
-        digest = hashlib.sha256(raw_tar).hexdigest()
-        b64 = base64.b64encode(raw_tar).decode("ascii")
-        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
-        bundle_lines = [
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
-            *[
-                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
-                for idx, chunk in enumerate(chunks)
-            ],
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
-        ]
+    buf = io.BytesIO()
+    files_to_pack = {
+        "results/summary.json": (json.dumps(private_summary) + "\n").encode("utf-8"),
+        "provenance.json": b"private provenance",
+        "runtime-fingerprint.json": b"{}",
+    }
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel_name, payload in files_to_pack.items():
+            ti = tarfile.TarInfo(name=rel_name)
+            ti.size = len(payload)
+            ti.mode = 0o600
+            tf.addfile(ti, io.BytesIO(payload))
+    raw_tar = buf.getvalue()
+    nonce = "0123456789abcdef0123456789abcdef"
+    digest = hashlib.sha256(raw_tar).hexdigest()
+    b64 = base64.b64encode(raw_tar).decode("ascii")
+    chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
+    bundle_lines = [
+        f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
+        *[
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+            for idx, chunk in enumerate(chunks)
+        ],
+        f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
+    ]
 
-        k8s_log_dir = tmp_path / "k8s_logs"
-        (k8s_log_dir / "_setup").mkdir(parents=True)
-        (k8s_log_dir / "job-1").mkdir(parents=True)
-        (k8s_log_dir / "_setup" / "setup-101-2.log").write_text(
-            "synthetic-private-stdout\n", encoding="utf-8"
-        )
-        (k8s_log_dir / "job-1" / "stage.log").write_text(
-            "synthetic-private-stderr\n", encoding="utf-8"
-        )
-        (k8s_log_dir / "job-1" / "monitor.log").write_text(
-            f"[worker-0] {retention_root}\n" + "\n".join(bundle_lines) + "\n",
-            encoding="utf-8",
-        )
-        collect_result = subprocess.run(
-            ["bash", "-e", "-c", collect["run"]],
-            env={
-                **os.environ,
-                "ARTIFACT_MODE": "recipe-sanity",
-                "ART_NONCE": nonce,
-                "WORKER_OUTCOME": "failure" if exit_code else "success",
-                "PPU_CI_ARTIFACT_DIR": str(private_dir),
-                "LOG_DIR": str(k8s_log_dir),
-                "JOB_NAME": "job-1",
-            },
-            capture_output=True,
-            text=True,
-        )
-        assert collect_result.returncode == 0, collect_result.stderr
-    else:
-        launcher_path = tmp_path / "scripts/ci/ppu_runtime_container.sh"
-        launcher_path.parent.mkdir(parents=True)
-        launcher_path.write_text(
-            'echo "synthetic-private-stdout"\necho "synthetic-private-stderr" >&2\n'
-            'mkdir "$PPU_CI_ARTIFACT_DIR/results"\n'
-            'printf "%s\\n" "$FAKE_PRIVATE_SUMMARY" > "$PPU_CI_ARTIFACT_DIR/results/summary.json"\n'
-            f"exit {exit_code}\n"
-        )
-        launch_result = subprocess.run(
-            ["bash", "-e", "-c", runtime["run"]],
-            env={
-                **os.environ,
-                "PPU_CI_SOURCE_DIR": str(tmp_path),
-                "PPU_CI_ARTIFACT_DIR": str(private_dir),
-                "FAKE_PRIVATE_SUMMARY": json.dumps(private_summary),
-            },
-            capture_output=True,
-            text=True,
-        )
-        assert launch_result.returncode == exit_code
-        assert not launch_result.stdout and not launch_result.stderr
+    k8s_log_dir = tmp_path / "k8s_logs"
+    (k8s_log_dir / "_setup").mkdir(parents=True)
+    (k8s_log_dir / "job-1").mkdir(parents=True)
+    (k8s_log_dir / "_setup" / "setup-101-2.log").write_text(
+        "synthetic-private-stdout\n", encoding="utf-8"
+    )
+    (k8s_log_dir / "job-1" / "stage.log").write_text(
+        "synthetic-private-stderr\n", encoding="utf-8"
+    )
+    (k8s_log_dir / "job-1" / "monitor.log").write_text(
+        f"[worker-0] {retention_root}\n" + "\n".join(bundle_lines) + "\n",
+        encoding="utf-8",
+    )
+    collect_result = subprocess.run(
+        ["bash", "-e", "-c", collect["run"]],
+        env={
+            **os.environ,
+            "TRUSTED_DIR": str(ROOT),
+            "TIER": tier,
+            "ARTIFACT_MODE": "recipe-sanity",
+            "ART_NONCE": nonce,
+            "WORKER_OUTCOME": "failure" if exit_code else "success",
+            "PPU_CI_ARTIFACT_DIR": str(private_dir),
+            "LOG_DIR": str(k8s_log_dir),
+            "JOB_NAME": "job-1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert collect_result.returncode == 0, collect_result.stderr
     assert (private_dir / "launcher.log").read_text().splitlines() == [
         "synthetic-private-stdout",
         "synthetic-private-stderr",
@@ -3200,6 +3214,7 @@ def test_recipe_retention_and_publication(
         (private_dir / "provenance.json").write_text("private provenance")
     retained_sources = {
         "summary.json": results_dir / "summary.json",
+        "runtime-fingerprint.json": private_dir / "runtime-fingerprint.json",
         "provenance.json": private_dir / "provenance.json",
         "launcher.log": private_dir / "launcher.log",
     }
@@ -5430,7 +5445,6 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
 
     non_pr_device_jobs = [
         ("_ppu-accuracy-tests.yaml", "accuracy"),
-        ("_ppu-recipe-model-sanity.yaml", "sanity"),
         ("_ppu-kernel-perf.yaml", "kernel-perf"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
     ]
@@ -5533,6 +5547,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(log_dir),
@@ -6062,6 +6077,7 @@ def test_recipe_fast_sanity_publish_fails_closed_when_artifact_collection_fails(
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(logs.parent),
@@ -6187,6 +6203,7 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(logs.parent),
@@ -6235,3 +6252,92 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
         assert fp_id["runtime_image_digest"] is None
         assert prov_id["runtime_image_id"] == config_sha
         assert "runtime_image_digest" not in prov_id
+
+
+def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path):
+    sanity_steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    tools = next(s for s in sanity_steps if s.get("id") == "tools")
+    runtime_image = next(s for s in sanity_steps if s.get("id") == "runtime-image")
+    retain = next(s for s in sanity_steps if s.get("id") == "retain")
+    publish = next(s for s in sanity_steps if s.get("id") == "publish")
+    candidate = next(s for s in sanity_steps if s.get("id") == "candidate")
+    enforce = next(
+        s for s in sanity_steps if s.get("name") == "Enforce model sanity verdict"
+    )
+    resolve_step = next(
+        s
+        for s in workflow("ppu-accuracy-nightly.yaml")["jobs"]["resolve-image"]["steps"]
+        if s.get("id") == "resolve"
+    )
+
+    assert tools["with"]["update-environment"] is False
+    assert candidate["env"]["PYTHON_BIN"] == "${{ steps.tools.outputs.python-path }}"
+
+    for step in (runtime_image, resolve_step):
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO"] == ""
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO_V034"] == ""
+
+    base_ctx = {
+        "steps.runtime.outcome": "success",
+        "steps.verify-trusted.outcome": "success",
+        "steps.tools.outcome": "success",
+        "steps.collect.outcome": "success",
+    }
+    assert (
+        expression(retain["if"], {**base_ctx, "steps.recipe.outcome": "skipped"})
+        is False
+    )
+    for recipe_outcome in ("success", "failure", "cancelled"):
+        assert (
+            expression(
+                retain["if"], {**base_ctx, "steps.recipe.outcome": recipe_outcome}
+            )
+            is True
+        )
+    assert (
+        expression(
+            retain["if"],
+            {
+                **base_ctx,
+                "steps.recipe.outcome": "skipped",
+                "steps.collect.outcome": "failure",
+            },
+        )
+        is True
+    )
+
+    private_dir = tmp_path / "private"
+    public_dir = tmp_path / "public"
+    private_dir.mkdir()
+    public_dir.mkdir()
+    summary_md = tmp_path / "summary.md"
+    pub = subprocess.run(
+        ["bash", "-e", "-c", publish["run"]],
+        env={
+            **os.environ,
+            "RECIPE_OUTCOME": "skipped",
+            "RETENTION_OUTCOME": "skipped",
+            "RETENTION": "",
+            "MODEL_KEY": "glm-5.3-flash",
+            "PRIVATE_DIR": str(private_dir),
+            "PUBLIC_DIR": str(public_dir),
+            "GITHUB_STEP_SUMMARY": str(summary_md),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Recipe sanity: not_run\nretention: not_configured\n" in pub.stdout
+    published = json.loads((public_dir / "summary.json").read_text(encoding="utf-8"))
+    assert published["status"] == "not_run"
+    assert published["retention"] == "not_configured"
+    assert (
+        expression(
+            enforce["if"],
+            {
+                "steps.publish.outcome": "success",
+                "steps.publish.outputs.status": "not_run",
+            },
+        )
+        is True
+    )

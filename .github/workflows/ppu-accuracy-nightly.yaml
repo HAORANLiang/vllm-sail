@@ -35,11 +35,8 @@ name: PPU accuracy nightly
 #     only reports "created" and uploads a *.pending-review.json artifact for
 #     a human to promote into the repository.
 #
-# Chip coverage: the lane runs on the self-hosted 8-ppu-m890p runner and uses
-# whatever devices that host exposes, so deepseek-v4-int8 (catalog board
-# OAM-810E) exercises the ZW-M890P int8 path here and its golden is bound to
-# that chip. A true 810E lane needs the ppu-scheduler-action route the kernel
-# and perf lanes use, which the local Docker wrapper cannot provide.
+# Legacy accuracy still uses the host runner. Recipe jobs request their board
+# and device count from the cluster; a missing golden is not a passing gate.
 #
 # Schedule: 16:00 UTC = 00:00 CST. The accuracy cases are long, so the window
 # starts at midnight CST ahead of the 18:30 UTC upstream-reuse and 20:00 UTC
@@ -470,8 +467,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.select.result == 'success' &&
       inputs.image_tag != '' && inputs.image_digest == '' }}
-    runs-on: 8-ppu-m890p
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -498,6 +500,11 @@ jobs:
           path: ${{ steps.workspace.outputs.trusted_rel }}
           persist-credentials: false
 
+      - name: Provision image selection tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         shell: bash
@@ -505,27 +512,33 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
+          if ! test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD 2>/dev/null)" = "$EXPECTED_SHA"; then
+            echo "::error::Trusted image configuration verification failed." >&2
+            exit 1
+          fi
+          if [[ -z "${PPU_CI_RUNTIME_IMAGE:-}" ]]; then
+            if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV" 2>/dev/null; then
+              echo "::error::Runtime image selection failed." >&2
+              exit 1
+            fi
+          fi
 
       - name: Resolve tag to immutable digest once
         id: resolve
         env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ needs.select.outputs.version }}
+          PPU_CI_RUNTIME_IMAGE_REPO: ""
+          PPU_CI_RUNTIME_IMAGE_REPO_V034: ""
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          digest_file="$(mktemp "${RUNNER_TEMP}/ppu-runtime-digest.XXXXXX")"
-          image_id="$(PPU_CI_RUNTIME_DIGEST_OUT="$digest_file" bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
-          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          raw_digest="$(<"$digest_file")"
-          rm -f -- "$digest_file"
-          digest="${raw_digest#@}"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Failed to resolve immutable runtime image digest." >&2
+          if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" \
+              --resolve-image --github-output "$GITHUB_OUTPUT" 2>/dev/null; then
+            echo "::error::Runtime image selection failed." >&2
             exit 1
           fi
-          printf 'image_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Clean up isolated checkout directories
         if: always() && steps.workspace.outcome == 'success'
@@ -538,7 +551,7 @@ jobs:
           for rel in "${TRUSTED_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
-              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              echo "::warning::Skipping unexpected checkout path." >&2
               continue
             fi
             target="${GITHUB_WORKSPACE}/${rel}"
@@ -601,6 +614,8 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_mode: false
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
@@ -620,6 +635,8 @@ jobs:
       needs.build.result == 'success' &&
       (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') }}
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}

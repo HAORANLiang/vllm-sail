@@ -74,6 +74,7 @@ POLICY_TIERS = frozenset(
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -449,7 +450,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -5844,8 +5845,8 @@ def model_sanity_has_accuracy_golden(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
-    # The model_sanity selector and runner currently target M890.
-    golden = accuracy.golden_filename(resolved["golden_model_key"], "890p")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
     return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
 
 

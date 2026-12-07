@@ -238,6 +238,148 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     )
 
 
+@pytest.mark.parametrize(
+    "tier,skip",
+    [
+        ("model_sanity", False),
+        ("model_sanity", True),
+        ("light_perf", False),
+        ("light_perf", True),
+    ],
+)
+def test_nightly_worker_install_mode_dataset_and_collector(tmp_path, tier, skip):
+    import json
+
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
+    dataset = tmp_path / "data"
+    gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+    gsm.mkdir(parents=True)
+    (dataset / "hf_cache/hub").mkdir(parents=True)
+    digest = "@sha256:" + "a" * 64
+    _write_exec(
+        staged / ".ppu-test-source-100-1/scripts/ci/ppu_e2e_recipe_sanity.sh",
+        """#!/usr/bin/env bash
+set -eu
+test "$EXPECTED_VLLM_COMMIT" = "$PPU_CI_CANDIDATE_UPSTREAM_COMMIT"
+test "$PRESET" = test-preset
+test -d "$HF_HOME/hub"
+if [[ "$PPU_CI_SKIP_WHEEL_INSTALL" == true ]]; then test -z "$WHEELS_DIR"; else test -f "$WHEELS_DIR/wheel-manifest.json"; fi
+mkdir -p "$RESULTS_DIR/results"
+for f in results/summary.json provenance.json runtime-fingerprint.json; do echo '{}' > "$RESULTS_DIR/$f"; done
+if [[ "$TIER" == model_sanity ]]; then
+  test -d "$GSM8K_DATASET_PATH"
+  mkdir "$RESULTS_DIR/results/evalscope"
+  echo private > "$RESULTS_DIR/results/evalscope/raw.txt"
+  echo '{}' > "$RESULTS_DIR/results/gsm8k.pending-review.json"
+else
+  echo '{}' > "$RESULTS_DIR/results/measurement.json"
+fi
+""",
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "PPU_CI_CANDIDATE_UPSTREAM_COMMIT": CANDIDATE_SHA,
+        "PPU_CI_SKIP_WHEEL_INSTALL": str(skip).lower(),
+        "PPU_CI_RUNTIME_IMAGE_DIGEST": digest,
+        "TIER": tier,
+        "PRESET": "test-preset",
+        "MODEL_ID": "org/model",
+        "RECIPE_PATH": "recipe",
+        "POLICY_PATH": "policy",
+        "PPU_CI_DATASET_ROOT": str(dataset),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["bash", str(ENTRYPOINT), "recipe-sanity"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if skip and tier == "light_perf":
+        assert result.returncode != 0 and "Prebuilt Nightly requires" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    logs = tmp_path / "logs/worker"
+    logs.mkdir(parents=True)
+    (logs / "monitor.log").write_text(
+        "\n".join("[worker-0] " + line for line in result.stdout.splitlines())
+    )
+    output = tmp_path / "collected"
+    collect = subprocess.run(
+        [sys.executable, "-I", str(ROOT / "scripts/ci/ppu_k8s_recipe_collect.py")],
+        env={
+            **os.environ,
+            "ART_NONCE": ART_NONCE,
+            "LOG_DIR": str(logs.parent),
+            "JOB_NAME": "worker",
+            "WORKER_OUTCOME": "success",
+            "PPU_CI_ARTIFACT_DIR": str(output),
+            "TIER": tier,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert collect.returncode == 0, collect.stderr
+    assert not (output / "results/evalscope").exists()
+    name = "gsm8k.pending-review.json" if tier == "model_sanity" else "measurement.json"
+    for path in (f"results/{name}", "runtime-fingerprint.json", "results/summary.json"):
+        assert json.loads((output / path).read_bytes()) == {}
+
+
+def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
+    script = tmp_path / "entrypoint.sh"
+    # Relocate the fixed infrastructure roots for the offline fixture, without
+    # offering a workflow input or runtime env override for physical host paths.
+    dataset = tmp_path / "datasets"
+    script.write_text(
+        re.sub(
+            r"(?m)^dataset_root=.+$",
+            f"dataset_root='{dataset}'",
+            ENTRYPOINT.read_text(),
+            count=1,
+        )
+    )
+    out = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "PR_CANDIDATE": "true",
+        "MODEL_ID": "example/model",
+        "GITHUB_OUTPUT": str(out),
+    }
+    missing = subprocess.run(
+        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, text=True
+    )
+    assert (
+        missing.returncode != 0
+        and not out.exists()
+        and str(tmp_path) not in missing.stderr
+    )
+    model = dataset / "hf_cache/hub/models--example--model"
+    (model / "refs").mkdir(parents=True)
+    (model / "refs/main").write_text("a" * 40)
+    (model / "snapshots").mkdir()
+    snapshot = dataset / "checkpoints/one-model"
+    snapshot.mkdir(parents=True)
+    (model / "snapshots" / ("a" * 40)).symlink_to(snapshot)
+    (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    subprocess.run(
+        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, check=True
+    )
+    mounts = out.read_text().strip().removeprefix("volumes=").split(",")
+    assert len(mounts) == 4 and f"{dataset}:{dataset}:ro" not in mounts
+    assert f"{snapshot}:{snapshot}:ro" in mounts
+
+
 def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
     src = staged / ".ppu-test-source-100-1"

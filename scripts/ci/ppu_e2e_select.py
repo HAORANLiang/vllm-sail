@@ -37,6 +37,7 @@ REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 NEUTRAL_COMPANION_PREFIXES = (
     "docs/",
@@ -378,6 +379,7 @@ def _recipe_entries(
                 "policy_path": pol_path.relative_to(active_root).as_posix(),
                 "recipe_path": rec_path.relative_to(active_root).as_posix(),
                 "variant": resolved["variant"],
+                "hardware": resolved["hardware"],
                 "model_id": resolved["hf_model_id"],
                 "golden_model_key": resolved["golden_model_key"],
                 "ppu_count": int(resolved["ppu_count"]),
@@ -628,6 +630,7 @@ def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
         pr_default = False
+        hardware = "zhenwu_m890"
         changed_files = None
         repo_root = None
         positionals = []
@@ -640,6 +643,17 @@ def main(argv: list) -> int:
             elif token == "--pr-default":
                 pr_default = True
                 idx += 1
+            elif token == "--hardware":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--hardware requires a hardware target or 'all'")
+                target = argv[idx + 1]
+                if (
+                    target != "all"
+                    and target not in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
+                ):
+                    raise ValueError(f"unknown hardware target: {target!r}")
+                hardware = None if target == "all" else target
+                idx += 2
             elif token == "--changed-files-file":
                 if idx + 1 >= len(argv):
                     raise ValueError("--changed-files-file requires a file path")
@@ -664,6 +678,7 @@ def main(argv: list) -> int:
         recipe_matrix = build_recipe_matrix(
             models,
             tier=tier,
+            hardware=hardware,
             changed_files=changed_files,
             include_all=include_all,
             pr_default=pr_default,

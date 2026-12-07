@@ -1077,6 +1077,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     permissions:
       contents: read
       actions: read
