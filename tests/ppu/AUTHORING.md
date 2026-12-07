@@ -15,6 +15,9 @@ CI matrix and full serving preset catalog, see [README.md](README.md).
 
 Every serving parameter belongs in exactly one place: the model's recipe YAML.
 Every CI execution and dataset switch belongs in `tests/ppu/policy/`.
+Accuracy CI selects Recipe policies with `recipe:<slug1,slug2>` or `recipe:all`;
+a blank selection means `recipe:all`. Policies do not declare legacy case replacements.
+Recipe accuracy gates continue to use the shared goldens in `tests/e2e/models/_golden/`.
 Repository-wide validation rejects any `schema_version: ppu-serving/v1` file
 created outside `tests/ppu/recipes/**/*.yaml`.
 
@@ -162,7 +165,7 @@ python3 scripts/ci/ppu_recipe.py render-matrix --check
 python3 scripts/ci/ppu_recipe.py diff --base-ref origin/main
 
 # 5. Run CPU unit tests covering recipes, selector, and workflows
-python3 -m pytest tests/ut/test_ppu_recipe.py tests/ut/test_e2e_ppu_pipeline.py -q
+python3 -m pytest tests/ut/test_ppu_recipe.py tests/ut/test_ppu_recipe_light_perf.py tests/ut/test_e2e_ppu_pipeline.py -q
 ```
 
 Before requesting review, complete the 3-item **Model Recipe Sign-off** checklist

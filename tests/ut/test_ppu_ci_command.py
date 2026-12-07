@@ -2887,11 +2887,10 @@ def test_nightly_report_keeps_case_verdict_separate_and_redacts_summary(
                 {
                     "select": {
                         "result": "success",
-                        "outputs": {"recipe_models": "glm-5.3", "legacy_models": ""},
+                        "outputs": {"recipe_models": "glm-5.3"},
                     },
                     "build": {"result": "success"},
                     "recipe": {"result": case_result},
-                    "legacy": {"result": "skipped"},
                 }
             ),
             "SUMMARY_DIR": str(tmp_path),
@@ -2917,17 +2916,18 @@ def test_nightly_report_keeps_case_verdict_separate_and_redacts_summary(
     assert states(gh) == []
 
 
-def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
+def test_nightly_report_summarizes_multi_case_recipe_results_in_table(tmp_path):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    legacy_dir = tmp_path / "ppu-pr-nightly-legacy-deepseek-v4-int8-900-2"
-    legacy_dir.mkdir()
-    (legacy_dir / "summary.json").write_text(
+    pass_dir = tmp_path / "ppu-recipe-model_sanity-minimax-m3-900-2"
+    pass_dir.mkdir()
+    (pass_dir / "summary.json").write_text(
         json.dumps(
             {
                 "status": "pass",
                 "failure_reason": "not_applicable",
                 "gsm8k": {"score": 0.91, "evaluated_samples": 1319},
+                "micro_e2e": "pass",
                 "extra": "PRIVATE_SECRET",
             }
         )
@@ -2953,12 +2953,10 @@ def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "glm-5.3,deepseek-v4-flash",
+                            "recipe_models": "minimax-m3,glm-5.3,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "failure"},
                 }
             ),
@@ -2972,7 +2970,7 @@ def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
         control.report()
     body = reply(gh)
     assert f"PR Nightly `all` at `{SHA}` — **Failed** (1/3 passed)" in body
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
     assert (
         "| `glm-5.3` | recipe | fail | 85.00% (1319) | pass | `gsm8k_gate_failed` |"
         in body
@@ -2987,15 +2985,16 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 ):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    # Attempt 1: legacy deepseek-v4-int8 passed, recipe glm-5.3 failed,
+    # Attempt 1: minimax-m3 passed, recipe glm-5.3 failed,
     # recipe deepseek-v4-flash failed.
     for dirname, payload in (
         (
-            "ppu-pr-nightly-legacy-deepseek-v4-int8-900-1",
+            "ppu-recipe-model_sanity-minimax-m3-900-1",
             {
                 "status": "pass",
                 "failure_reason": "not_applicable",
                 "gsm8k": {"score": 0.91, "evaluated_samples": 1319},
+                "micro_e2e": "pass",
             },
         ),
         (
@@ -3028,21 +3027,19 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         d.mkdir()
         (d / "summary.json").write_text(json.dumps(payload))
 
-    # Case A: Re-run failed jobs succeeded for both lanes (2/2 passed).
+    # Case A: Re-run failed jobs succeeded for both cases (2/2 passed).
     current, gh, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "deepseek-v4-int8,glm-5.3"}},
+        {"inputs": {**INPUTS, "case_id": "minimax-m3,glm-5.3"}},
         {
             "NEEDS": json.dumps(
                 {
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "glm-5.3",
+                            "recipe_models": "minimax-m3,glm-5.3",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "success"},
                 }
             ),
@@ -3053,7 +3050,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         "/actions/runs/900/jobs",
         [
             {
-                "name": "PR Nightly legacy accuracy / Accuracy deepseek-v4-int8",
+                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
                 "run_attempt": 1,
                 "conclusion": "success",
             },
@@ -3071,28 +3068,25 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     NightlyController(gh, current.event, current.env).report()
     body = reply(gh)
     assert (
-        f"PR Nightly `deepseek-v4-int8,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)"
-        in body
+        f"PR Nightly `minimax-m3,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)" in body
     )
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
     assert "| `glm-5.3` | recipe | pass | 93.00% (1319) | pass | — |" in body
 
     # Case B: deepseek-v4-flash was rerun in attempt 2 and cancelled before
     # uploading attempt-2 summary; must NOT fall back to attempt-1 failure summary.
     current2, gh2, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "deepseek-v4-int8,deepseek-v4-flash"}},
+        {"inputs": {**INPUTS, "case_id": "minimax-m3,deepseek-v4-flash"}},
         {
             "NEEDS": json.dumps(
                 {
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "deepseek-v4-flash",
+                            "recipe_models": "minimax-m3,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "cancelled"},
                 }
             ),
@@ -3103,7 +3097,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         "/actions/runs/900/jobs",
         [
             {
-                "name": "PR Nightly legacy accuracy / Accuracy deepseek-v4-int8",
+                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
                 "run_attempt": 1,
                 "conclusion": "success",
             },
@@ -3122,7 +3116,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         NightlyController(gh2, current2.event, current2.env).report()
     body2 = reply(gh2)
     assert "(1/2 passed)" in body2
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body2
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body2
     assert "| `deepseek-v4-flash` | recipe | cancelled | — | — | — |" in body2
     assert "gsm8k_gate_failed" not in body2
     assert "50.00%" not in body2
@@ -3151,12 +3145,10 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "",
                             "recipe_models": "glm-5.3-flash,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "skipped"},
                     "recipe": {"result": "failure"},
                 }
             ),

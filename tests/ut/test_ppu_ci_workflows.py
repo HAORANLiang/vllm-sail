@@ -695,6 +695,16 @@ def test_ops_manual_entry_structure():
     assert jobs["ops-tests"]["uses"] == "./.github/workflows/_ppu-ops-tests.yaml"
 
 
+@pytest.mark.parametrize(
+    "filename", ["ppu-accuracy-nightly.yaml", "ppu-pr-nightly.yaml", "ppu-debug.yaml"]
+)
+def test_ppu_workflows_keep_cache_and_queue_contracts(filename):
+    wf = workflow(filename)
+    assert wf["cache-mode"] == "none"
+    if filename != "ppu-debug.yaml":
+        assert wf["concurrency"]["queue"] == "max"
+
+
 def test_debug_structure():
     config = workflow("ppu-debug.yaml")
     assert config["name"] == "PPU debug"
@@ -705,7 +715,6 @@ def test_debug_structure():
         "wheel_source_sha",
         "target",
         "models",
-        "accuracy_models",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -716,14 +725,11 @@ def test_debug_structure():
         "both",
         "pin-ut",
         "model-tests",
-        "accuracy-tests",
         "kernel-perf",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
     assert inputs["models"]["default"] == "qwen3.8-27b-m890p"
-    assert inputs["accuracy_models"]["type"] == "string"
-    assert inputs["accuracy_models"]["default"] == "deepseek-v4-mxfp4"
     assert "concurrency" not in config
     jobs = config["jobs"]
     expected_jobs = {
@@ -736,11 +742,6 @@ def test_debug_structure():
             "inputs.target == 'both' || inputs.target == 'model-tests'",
             "_ppu-model-tests.yaml",
             {"models": "${{ inputs.models }}"},
-        ),
-        "accuracy-tests": (
-            "inputs.target == 'accuracy-tests'",
-            "_ppu-accuracy-tests.yaml",
-            {"models": "${{ inputs.accuracy_models }}"},
         ),
         "kernel-perf": (
             "inputs.target == 'both' || inputs.target == 'kernel-perf'",
@@ -1821,24 +1822,20 @@ def test_recipe_model_sanity_has_one_scheduled_entry():
 
 
 @pytest.mark.parametrize(
-    "event,models,enabled,legacy_cases,recipe_slugs,error",
+    "event,models,enabled,recipe_slugs,error",
     [
-        ("schedule", "", "true", [], "", ""),
-        ("schedule", "", "TRUE", [], "", ""),
-        ("schedule", "", "false", None, None, ""),
-        ("schedule", "", "", None, None, ""),
-        ("workflow_dispatch", "", "true", None, None, ""),
-        ("workflow_dispatch", " \t", "true", None, None, ""),
-        ("workflow_dispatch", " ,\t, ", "true", [], None, "nonempty legacy model keys"),
-        ("workflow_dispatch", "recipe:all", "true", [], "", ""),
-        ("workflow_dispatch", "recipe:all ", "true", [], "", ""),
-        ("workflow_dispatch", " recipe:all ", "true", [], "", ""),
-        ("workflow_dispatch", "recipe:qwen3.8-27b-810e", "true", [], None, ""),
+        ("schedule", "", "true", "", ""),
+        ("schedule", "", "TRUE", "", ""),
+        ("workflow_dispatch", "", "true", "", ""),
+        ("workflow_dispatch", " \t", "true", "", ""),
+        ("workflow_dispatch", "recipe:all", "true", "", ""),
+        ("workflow_dispatch", "recipe:all ", "true", "", ""),
+        ("workflow_dispatch", " recipe:all ", "true", "", ""),
+        ("workflow_dispatch", "recipe:qwen3.8-27b-810e", "true", None, ""),
         (
             "workflow_dispatch",
             "recipe:qwen3.8-27b-810e,glm-5.3,minimax-m3.1-flash-810e,minimax-m3-810e",
             "true",
-            [],
             "glm-5.3",
             "",
         ),
@@ -1846,40 +1843,40 @@ def test_recipe_model_sanity_has_one_scheduled_entry():
             "workflow_dispatch",
             "recipe:deepseek-v4.1-flash-810e",
             "true",
-            [],
             None,
             "has no tier 'model_sanity'",
-        ),
-        ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", [], None, ""),
-        (
-            "workflow_dispatch",
-            " recipe:all ",
-            "false",
-            [],
-            None,
-            "Recipe accuracy is disabled",
-        ),
-        (
-            "workflow_dispatch",
-            "glm-5.3-mxfp4-tp4",
-            "true",
-            ["glm-5.3-mxfp4-tp4"],
-            None,
-            "",
         ),
         (
             "workflow_dispatch",
             "recipe:glm-5.3, deepseek-v4-flash",
             "true",
-            [],
             "glm-5.3,deepseek-v4-flash",
             "",
         ),
+        ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
         (
             "workflow_dispatch",
-            "recipe:glm-5.3",
-            "",
-            [],
+            "light_perf:typo",
+            "true",
+            None,
+            "Unknown light perf policy",
+        ),
+        ("workflow_dispatch", "glm-5.3-mxfp4-tp4", "true", None, "Use recipe:"),
+        ("workflow_dispatch", "glm-5.3", "true", None, "Use recipe:"),
+        (
+            "workflow_dispatch",
+            "recipe: ,",
+            "true",
+            None,
+            "nonempty Recipe policy slugs",
+        ),
+        ("workflow_dispatch", "recipe:glm-5.3,glm-5.3", "true", None, "distinct"),
+        ("workflow_dispatch", "recipe:all,glm-5.3", "true", None, "Specify recipe:all"),
+        ("workflow_dispatch", "recipe:typo", "true", None, "unknown recipe policy key"),
+        (
+            "workflow_dispatch",
+            "recipe:all",
+            "false",
             None,
             "Recipe accuracy is disabled",
         ),
@@ -1887,31 +1884,15 @@ def test_recipe_model_sanity_has_one_scheduled_entry():
             "workflow_dispatch",
             "recipe:glm-5.3",
             "TRUE",
-            [],
             None,
             "Recipe accuracy is disabled",
         ),
-        (
-            "workflow_dispatch",
-            "recipe: ,",
-            "true",
-            [],
-            None,
-            "nonempty Recipe policy slugs",
-        ),
-        ("workflow_dispatch", "recipe:glm-5.3,glm-5.3", "true", [], None, "distinct"),
-        (
-            "workflow_dispatch",
-            "recipe:typo",
-            "true",
-            [],
-            None,
-            "unknown recipe policy key",
-        ),
+        ("workflow_dispatch", "", "false", None, "Recipe accuracy is disabled"),
+        ("schedule", "", "false", None, "Recipe accuracy is disabled"),
     ],
 )
 def test_accuracy_nightly_routes_selected_models(
-    tmp_path, event, models, enabled, legacy_cases, recipe_slugs, error
+    tmp_path, event, models, enabled, recipe_slugs, error
 ):
     jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
     selector = next(
@@ -1945,25 +1926,22 @@ def test_accuracy_nightly_routes_selected_models(
     if error:
         assert result.returncode != 0 and error in result.stderr
         assert not output.exists()
-        assert (
-            expression(
-                jobs["notify-summary"]["if"],
-                {
-                    "github.repository": "vllm-project/vllm-sail",
-                    "github.ref": "refs/heads/main",
-                    "github.event_name": event,
-                    "inputs.models": models,
-                    "inputs.notify": True,
-                    "needs.select.result": "failure",
-                    "needs.select.outputs.full_run": "true",
-                },
-            )
-            is False
-        )
+        assert expression(
+            jobs["notify-summary"]["if"],
+            {
+                "github.repository": "vllm-project/vllm-sail",
+                "github.ref": "refs/heads/main",
+                "github.event_name": event,
+                "inputs.models": models,
+                "inputs.notify": True,
+                "needs.select.result": "failure",
+                "needs.select.outputs.full_run": "true",
+            },
+        ) == (event == "schedule")
         return
     assert result.returncode == 0, result.stderr
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    legacy_matrix = values.get("matrix", "")
+    assert "matrix" not in values
     context = {
         "github.repository": "vllm-project/vllm-sail",
         "github.ref": "refs/heads/main",
@@ -1976,7 +1954,6 @@ def test_accuracy_nightly_routes_selected_models(
         "needs.select.outputs.recipe_models": values.get("recipe_models", ""),
         "needs.select.outputs.run_recipe": values.get("run_recipe", "false"),
         "needs.select.outputs.run_light_perf": values.get("run_light_perf", ""),
-        "needs.select.outputs.matrix": legacy_matrix,
     }
     context.update(
         {
@@ -1985,7 +1962,7 @@ def test_accuracy_nightly_routes_selected_models(
             "needs.select.outputs.full_run": values.get("full_run", ""),
         }
     )
-    full_selection = legacy_cases is None or recipe_slugs == ""
+    full_selection = recipe_slugs == ""
     assert values["full_run"] == str(full_selection).lower()
     assert bool(expression(jobs["notify-summary"]["if"], context)) == full_selection
     if event == "workflow_dispatch" and full_selection:
@@ -2006,28 +1983,63 @@ def test_accuracy_nightly_routes_selected_models(
             )
             is False
         )
-    assert expression(jobs["accuracy"]["if"], context) == (legacy_cases != [])
+    assert "accuracy" not in jobs
     assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
         models.strip() == "light_perf:deepseek-v4.1-flash"
     )
-    if legacy_cases is None:
-        catalog = json.loads((ROOT / "scripts/ci/ppu_e2e_models.json").read_text())
-        expected = [
-            entry["key"] for entry in catalog if entry["category"] == "accuracy"
-        ]
-        assert [
-            entry["model"] for entry in json.loads(legacy_matrix)["include"]
-        ] == expected
-    elif legacy_cases:
-        assert [
-            entry["model"] for entry in json.loads(legacy_matrix)["include"]
-        ] == legacy_cases
-    else:
-        assert legacy_matrix == ""
+    if recipe_slugs is not None:
+        selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
+        if recipe_slugs:
+            assert selected == recipe_slugs.split(",")
+        else:
+            expected = subprocess.check_output(
+                [
+                    sys.executable,
+                    "scripts/ci/ppu_e2e_select.py",
+                    "--recipes",
+                    "all",
+                    "model_sanity",
+                ],
+                cwd=ROOT,
+                text=True,
+            )
+            assert selected == [
+                r["key"]
+                for r in json.loads(expected.removeprefix("recipe_matrix="))["include"]
+            ]
+            assert selected
     recipe = jobs["recipe-model-sanity"]
-    assert "accuracy" in recipe["needs"]
+    assert "accuracy" not in recipe["needs"]
     assert bool(expression(recipe["if"], context)) == (recipe_slugs is not None)
     assert recipe["with"]["models"] == "${{ needs.select.outputs.recipe_models }}"
+
+    lane_810e = jobs["recipe-model-sanity-810e"]
+    assert lane_810e["uses"] == recipe["uses"]
+    assert lane_810e["secrets"] == recipe["secrets"]
+    assert lane_810e["needs"] == ["build", "select", "resolve-image"]
+    assert "selected_matrix" not in lane_810e["with"]
+    assert lane_810e["with"] == {
+        **recipe["with"],
+        "hardware": "zhenwu_810e",
+        "models": "${{ needs.select.outputs.recipe_810e_models }}",
+    }
+    assert "recipe-model-sanity-810e" in jobs["notify-summary"]["needs"]
+    entries_810e = json.loads(values["recipe_810e_matrix"])["include"]
+    keys_810e = [entry["key"] for entry in entries_810e]
+    if recipe_slugs == "":
+        assert len(keys_810e) == 8
+        assert keys_810e[:2] == ["minimax-m3-810e", "minimax-m3.1-flash-810e"]
+    elif "minimax-m3.1-flash-810e" in models:
+        assert keys_810e == [
+            "minimax-m3.1-flash-810e",
+            "minimax-m3-810e",
+            "qwen3.8-27b-810e",
+        ]
+    elif models == "recipe:qwen3.8-27b-810e":
+        assert keys_810e == ["qwen3.8-27b-810e"]
+    else:
+        assert keys_810e == []
+    assert all(entry["hardware"] == "zhenwu_810e" for entry in entries_810e)
     assert values.get("recipe_models", "") == (recipe_slugs or "")
 
     lane_810e = jobs["recipe-model-sanity-810e"]
@@ -2093,57 +2105,14 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
-@pytest.mark.parametrize(
-    ("models", "scheduled", "skip_wheel_build", "required"),
-    [
-        (" recipe:all ", False, False, True),
-        (" recipe:glm-5.3 ", False, False, True),
-        (" light_perf:deepseek-v4.1-flash ", False, False, True),
-        (" \t", False, True, True),
-        ("glm-5.3-mxfp4-tp4", False, False, False),
-        (" \t", False, False, False),
-        ("", True, False, True),
-    ],
-)
-def test_accuracy_nightly_recipe_dependencies_follow_normalized_input(
-    tmp_path, models, scheduled, skip_wheel_build, required
-):
+def test_nightly_select_installs_recipe_dependencies_when_enabled():
     steps = workflow("ppu-accuracy-nightly.yaml")["jobs"]["select"]["steps"]
-    requirements = next(
-        step for step in steps if step.get("id") == "recipe-dependencies"
-    )
-    assert requirements["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
-    output = tmp_path / "github-output"
-    script = requirements["run"].replace("python3 -", f'"{sys.executable}" -', 1)
-    subprocess.run(
-        ["bash", "-e", "-c", script],
-        env={
-            **os.environ,
-            "MODELS": models,
-            "SCHEDULED": str(scheduled).lower(),
-            "SKIP_WHEEL_BUILD": str(skip_wheel_build).lower(),
-            "GITHUB_OUTPUT": str(output),
-        },
-        check=True,
-    )
-    published = (
-        dict(line.split("=", 1) for line in output.read_text().splitlines())
-        if output.exists()
-        else {}
-    )
-    context = {"steps.recipe-dependencies.outputs.required": published.get("required")}
-    setup = next(
-        step
-        for step in steps
-        if step.get("uses", "").startswith("actions/setup-python@")
-    )
-    install = next(
-        step
-        for step in steps
-        if step.get("name") == "Install Recipe selector dependency"
-    )
-    for step in (setup, install):
-        assert bool(expression(step["if"], context)) == required
+    for step in steps:
+        if (
+            step.get("uses", "").startswith("actions/setup-python@")
+            or step.get("name") == "Install Recipe selector dependency"
+        ):
+            assert step["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
 
 
 def test_light_perf_artifact_upload_precedes_failed_verdict():
@@ -2616,7 +2585,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         assert proc.returncode == 0, (good_env, proc.stderr)
 
     # skip_wheel_build=true + blank models routes directly to Recipe model_sanity
-    # and skips build + legacy accuracy.
+    # and skips the build.
     selector = next(
         step for step in jobs["select"]["steps"] if step.get("id") == "select"
     )
@@ -2638,7 +2607,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         check=True,
     )
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert values["matrix"] == ""
+    assert "matrix" not in values
     assert values["recipe_models"] == ""
     assert values["run_recipe"] == "true"
     assert values["run_recipe_810e"] == "true"
@@ -2655,14 +2624,12 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "needs.select.result": "success",
         "needs.build.result": "skipped",
         "needs.resolve-image.result": "success",
-        "needs.select.outputs.matrix": values["matrix"],
         "needs.select.outputs.recipe_models": values["recipe_models"],
         "needs.select.outputs.run_recipe": values["run_recipe"],
         "needs.select.outputs.run_recipe_810e": values["run_recipe_810e"],
         "needs.select.outputs.full_run": values["full_run"],
     }
     assert expression(jobs["build"]["if"], prebuilt_ctx) is False
-    assert expression(jobs["accuracy"]["if"], prebuilt_ctx) is False
     assert expression(jobs["recipe-model-sanity"]["if"], prebuilt_ctx) is True
     assert expression(jobs["recipe-model-sanity-810e"]["if"], prebuilt_ctx) is True
 
@@ -2676,18 +2643,11 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
 
     # Verify GitHub Actions truthiness for skip_wheel_build ternary expressions
     # across caller and leaf workflows ('' is falsy, so `true && '' || x` would break).
-    acc_leaf = workflow("_ppu-accuracy-tests.yaml")["jobs"]["accuracy"]["steps"]
-    acc_run = next(
-        s
-        for s in acc_leaf
-        if s.get("if") == "!inputs.pr_mode"
-        and "ppu_runtime_container.sh" in s.get("run", "")
-    )
     rec_leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     rec_run = next(s for s in rec_leaf if s.get("id") == "recipe")
-    for skip, exp_run_id, exp_sha, exp_wheels in (
-        (True, "", "", ""),
-        (False, "12345", "a" * 40, "/tmp/wheels"),
+    for skip, exp_run_id, exp_sha in (
+        (True, "", ""),
+        (False, "12345", "a" * 40),
     ):
         expr_ctx = {
             "inputs.skip_wheel_build": skip,
@@ -2696,15 +2656,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
             "github.run_id": "12345",
             "github.sha": "b" * 40,
             "needs.select.outputs.target_sha": "a" * 40,
-            "steps.runtime.outputs.wheels": "/tmp/wheels",
         }
-        assert (
-            expression(jobs["accuracy"]["with"]["build_run_id"], expr_ctx) == exp_run_id
-        )
-        assert (
-            expression(jobs["accuracy"]["with"]["wheel_source_sha"], expr_ctx)
-            == exp_sha
-        )
         assert (
             expression(jobs["recipe-model-sanity"]["with"]["build_run_id"], expr_ctx)
             == exp_run_id
@@ -2714,10 +2666,6 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
                 jobs["recipe-model-sanity"]["with"]["wheel_source_sha"], expr_ctx
             )
             == exp_sha
-        )
-        assert expression(acc_run["env"]["PPU_CI_WHEELS_DIR"], expr_ctx) == exp_wheels
-        assert (
-            expression(acc_run["env"]["PPU_CI_WHEEL_SOURCE_SHA"], expr_ctx) == exp_sha
         )
         download = next(
             s for s in rec_leaf if s.get("uses") == "actions/download-artifact@v4"
@@ -2795,7 +2743,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     assert "SOURCE_DIR" not in resolve_step["run"]
 
     # P1 #3: tag-only dispatch resolves an immutable sha256 digest once per run
-    # and passes that single digest to every legacy and Recipe model job.
+    # and passes that single digest to the model sanity and light perf jobs.
     resolve_job = jobs["resolve-image"]
     assert resolve_job["needs"] == "select"
     assert resolve_job["runs-on"] == "sail-cluster"
@@ -2868,7 +2816,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     assert proc.returncode == 0, proc.stderr
     assert gh_out.read_text().strip() == f"image_digest={expected_digest}"
 
-    for consumer in ("accuracy", "recipe-model-sanity"):
+    for consumer in ("recipe-light-perf", "recipe-model-sanity"):
         assert "resolve-image" in jobs[consumer]["needs"]
         assert (
             jobs[consumer]["with"]["image_digest"]
@@ -2992,7 +2940,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         assert expression(group_expr, dev_override_ctx) == expected_group
     assert dispatch["permissions"] == {"actions": "write"}
     assert "--ref releases/v0.34.0" in dispatch["steps"][0]["run"]
-    for consumer in ("build", "accuracy", "recipe-model-sanity"):
+    for consumer in ("build", "recipe-light-perf", "recipe-model-sanity"):
         assert (
             jobs[consumer]["with"]["runtime_version"]
             == "${{ needs.select.outputs.version }}"
@@ -3003,13 +2951,9 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     )
 
 
-def test_recipe_model_sanity_runs_two_way_parallel_while_legacy_stays_serial():
-    recipe_sanity = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
-    legacy_leaf = workflow("_ppu-accuracy-tests.yaml")["jobs"]["accuracy"]
-    nightly_legacy = workflow("ppu-accuracy-nightly.yaml")["jobs"]["accuracy"]
-    assert recipe_sanity["strategy"]["max-parallel"] == 2
-    assert legacy_leaf["strategy"]["max-parallel"] == 1
-    assert nightly_legacy["strategy"]["max-parallel"] == 1
+def test_recipe_model_sanity_runs_two_way_parallel():
+    recipe = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    assert recipe["strategy"]["max-parallel"] == 2
 
 
 def test_nightly_public_summary_exports_safe_image_digest_and_versions(tmp_path):
@@ -4784,7 +4728,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     assert pr_trigger["branches"] == ["main", "releases/**"]
     assert "tests/ppu/**" in pr_trigger["paths"]
     assert "tests/e2e/models/**" in pr_trigger["paths"]
-    assert "scripts/ci/ppu_e2e_models.json" in pr_trigger["paths"]
+    assert "scripts/ci/ppu_e2e_models.json" not in pr_trigger["paths"]
     assert "scripts/ci/ppu_recipe.py" in pr_trigger["paths"]
 
     def _matches_actions_glob(rel_path: str, pattern: str) -> bool:
@@ -4844,10 +4788,6 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     shutil.copy2(ROOT / "scripts/ci/ppu_recipe.py", repo / "scripts/ci/ppu_recipe.py")
     shutil.copy2(
         ROOT / "scripts/ci/ppu_e2e_select.py", repo / "scripts/ci/ppu_e2e_select.py"
-    )
-    shutil.copy2(
-        ROOT / "scripts/ci/ppu_e2e_models.json",
-        repo / "scripts/ci/ppu_e2e_models.json",
     )
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
@@ -4973,10 +4913,6 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
                 )
 
     expected = {
-        ("_ppu-accuracy-tests.yaml", "accuracy"): (
-            "runtime",
-            ("source_rel", "trusted_rel"),
-        ),
         ("_ppu-kernel-perf.yaml", "kernel-perf"): ("runtime", ("source_rel",)),
         ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel", "trusted_rel")),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
@@ -5750,7 +5686,6 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert "PPU_CI_SOURCE_DIR" not in publish_step["env"]
 
     non_pr_device_jobs = [
-        ("_ppu-accuracy-tests.yaml", "accuracy"),
         ("_ppu-kernel-perf.yaml", "kernel-perf"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
     ]

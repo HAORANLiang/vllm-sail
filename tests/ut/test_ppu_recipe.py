@@ -223,28 +223,35 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     assert report["checked_flag_sets"] >= 20
 
 
-def test_glm53_flash_matches_legacy_tp2_and_default_fast_sanity() -> None:
+def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3-flash.yaml"
-    legacy = next(
-        case
-        for case in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
-        if case["key"] == "glm-5.3-flash-mxfp4-tp2"
-    )
     resolved = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
     )
-    assert resolved["ppu_count"] == legacy["ppu_count"] == 2
-    assert resolved["hf_model_id"] == legacy["model_id"]
-    assert resolved["golden_model_key"] == legacy["model_key"]
-    assert {
+    assert resolved["ppu_count"] == 2
+    assert resolved["hardware"] == "zhenwu_m890"
+    assert resolved["precision"] == "mxfp4"
+    assert resolved["hf_model_id"] == (
+        "T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-"
+        "Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    )
+    assert resolved["golden_model_key"] == "glm_5_3_flash_mxfp4"
+    flags = {
         flag: value
         for flag, value, _ in ppu_recipe._parse_flag_entries(resolved["flags"])
-        if flag != "--enable-prefix-caching"
-    } == {
-        flag: value
-        for flag, value, _ in ppu_recipe._parse_flag_entries(legacy["server_cmd"][9:])
     }
+    assert flags["--tensor-parallel-size"] == "2"
+    assert flags["--block-size"] == "256"
+    assert flags["--max-model-len"] == "16384"
+    assert flags["--tool-call-parser"] == "glm47"
+    assert flags["--reasoning-parser"] == "glm45"
+    assert flags["--distributed-timeout-seconds"] == "3600"
+    assert flags["--cpu-distributed-timeout-seconds"] == "3600"
+    assert json.loads(flags["--limit-mm-per-prompt"]) == {"image": 0, "video": 0}
+    assert "--enable-auto-tool-choice" in flags
+    assert "--enable-prefix-caching" in flags
+    assert "--speculative-config" not in flags
     fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
     assert any(
         item["key"] == "glm-5.3-flash" and item["ppu_count"] == 2 for item in fast
@@ -429,16 +436,10 @@ def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
     assert "--enable-prefix-caching" not in resolved_dpep["flags"]
 
 
-def test_resolve_minimax_reproduces_the_retired_catalog_case() -> None:
+def test_resolve_minimax_fp8_recipe_and_golden_contract() -> None:
     recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.yaml"
     policy = POLICY_DIR / "models" / "minimax-m3.yaml"
-    catalog = {
-        entry["key"]: entry
-        for entry in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
-    }
-    legacy = catalog["minimax-m3-fp8"]
     policy_doc = ppu_recipe._load_yaml(policy)
-    assert policy_doc["replaces_legacy_cases"] == ["minimax-m3-fp8"]
     # The shared recipe also carries the MXFP4 variant, so the FP8 policy has to
     # pin the default variant explicitly instead of inheriting whatever is first.
     assert policy_doc["variant"] == "default"
@@ -446,18 +447,23 @@ def test_resolve_minimax_reproduces_the_retired_catalog_case() -> None:
         recipe, policy_path=policy, tier="model_sanity"
     )
     assert resolved_ms["variant"] == "default"
-    assert resolved_ms["ppu_count"] == legacy["ppu_count"] == 8
-    assert resolved_ms["hf_model_id"] == legacy["model_id"]
-    assert resolved_ms["golden_model_key"] == legacy["model_key"]
-    assert resolved_ms["served_name"] == legacy["served_name"]
+    assert resolved_ms["ppu_count"] == 8
+    assert resolved_ms["precision"] == "fp8"
+    assert resolved_ms["hf_model_id"] == (
+        "T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    )
+    assert resolved_ms["golden_model_key"] == "minimax-m3-fp8"
+    assert (
+        resolved_ms["served_name"] == "MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    )
     assert resolved_ms["runtime_env"] == {"VLLM_SERVER_DEV_MODE": "1"}
-    # The recipe follows the P0 single-node serving baseline (FP8 KV cache,
-    # block size 128, M3 tool-call/reasoning parsers), so the legacy argv is no
-    # longer reproduced flag by flag. Retirement only requires the TP layout,
-    # timeout and cache contract below; the accuracy claim rests on the golden
-    # band of the Nightly model_sanity run.
+    # Serving capability checks are separate from the Nightly golden accuracy gate.
     flags = resolved_ms["flags"]
     assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
+    assert flags[flags.index("--kv-cache-dtype") + 1] == "fp8"
+    assert flags[flags.index("--block-size") + 1] == "128"
+    assert flags[flags.index("--tool-call-parser") + 1] == "minimax_m3"
+    assert flags[flags.index("--reasoning-parser") + 1] == "minimax_m3"
     assert flags[flags.index("--distributed-timeout-seconds") + 1] == "3600"
     assert flags[flags.index("--cpu-distributed-timeout-seconds") + 1] == "3600"
     assert "--enable-prefix-caching" in flags
@@ -607,7 +613,6 @@ def test_minimax_flash_megamoe_recipe() -> None:
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     base_slug = "deepseek-v4-flash"
     slug = f"{base_slug}-dp-ep"
-    legacy_case = "deepseek-v4-mxfp4-dp-ep"
     matrix = ppu_e2e_select.build_recipe_matrix(slug, "model_sanity")
     (entry,) = matrix["include"]
     recipe = ROOT / entry["recipe_path"]
@@ -622,26 +627,48 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
         policy_path=POLICY_DIR / "models" / f"{base_slug}.yaml",
         tier="model_sanity",
     )
-    legacy = next(
-        case
-        for case in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
-        if case["key"] == legacy_case
-    )
     assert entry["ppu_count"] == resolved["ppu_count"] == 8
     assert entry["preset"] == resolved["preset"] == "dp_ep_low_latency"
     assert entry["config_digest"] == resolved["config_digest"] != base["config_digest"]
-    assert set(legacy["server_env"].items()) <= set(resolved["server_env"].items())
+    assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "6000"}
+    assert resolved["golden_model_key"] == "deepseek_v4_mxfp4"
+    assert resolved["hf_model_id"] == base["hf_model_id"]
 
     def flags(args):
         return {name: value for name, value, _ in ppu_recipe._parse_flag_entries(args)}
 
     effective = flags(resolved["flags"])
     assert "--tensor-parallel-size" not in effective
-    for key, value in flags(legacy["server_cmd"][9:]).items():
-        if key.endswith("-config"):
-            assert json.loads(effective[key]) == json.loads(value)
-        else:
-            assert effective[key] == value
+    assert effective["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in effective
+    assert effective["--all2all-backend"] == "deepep_low_latency"
+    assert effective["--gpu-memory-utilization"] == "0.9"
+    assert effective["--max-model-len"] == "16384"
+    assert effective["--max-num-batched-tokens"] == "1024"
+    assert effective["--max-num-seqs"] == "128"
+    assert effective["--kv-cache-dtype"] == "fp8"
+    assert effective["--block-size"] == "256"
+    assert effective["--tool-call-parser"] == "deepseek_v4"
+    assert effective["--reasoning-parser"] == "deepseek_v4"
+    assert effective["--tokenizer-mode"] == "deepseek_v4"
+    assert effective["--distributed-timeout-seconds"] == "3600"
+    assert effective["--cpu-distributed-timeout-seconds"] == "3600"
+    assert "--enable-auto-tool-choice" in effective
+    assert "--enable-prefix-caching" in effective
+    assert json.loads(effective["--reasoning-config"]) == {
+        "reasoning_parser": "deepseek_v4",
+        "reasoning_start_str": "",
+        "reasoning_end_str": "",
+    }
+    assert json.loads(effective["--speculative-config"]) == {
+        "method": "dspark",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+    }
+    assert json.loads(effective["--compilation-config"]) == {
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "custom_ops": ["all"],
+    }
     fast_default = ppu_e2e_select.build_recipe_matrix(
         "", "fast_sanity", pr_default=True
     )
@@ -778,30 +805,34 @@ def test_resolve_deepseek_v41_and_v4_pro_recipes() -> None:
     }
 
 
-def test_resolve_kimi_k26_matches_catalog_and_sampling_contract() -> None:
+def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
     recipe = RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml"
     policy = POLICY_DIR / "models" / "kimi-k2.6.yaml"
-    catalog = {
-        entry["key"]: entry
-        for entry in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
-    }
-    legacy = catalog["kimi-k2.6-mxfp4-tp8"]
-    cat_flags = legacy["server_cmd"][9:]
-
     resolved_ms = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
     )
     assert resolved_ms["ppu_count"] == 8
-    assert resolved_ms["server_env"] == legacy["server_env"]
+    assert resolved_ms["server_env"] == {
+        "DG_USE_MOE_DYNAMIC_TILE": "1",
+        "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
+    }
     # The executor injects prefix caching from the policy; the recipe itself
-    # must not hardcode it, and the resolved command still covers every
-    # legacy serve flag.
+    # must not hardcode it.
     assert resolved_ms["flags"][-1] == "--enable-prefix-caching"
-    assert set(cat_flags) <= set(resolved_ms["flags"])
+    flags = {
+        name: value
+        for name, value, _ in ppu_recipe._parse_flag_entries(resolved_ms["flags"])
+    }
+    assert flags["--tensor-parallel-size"] == "8"
+    assert flags["--gpu-memory-utilization"] == "0.9"
+    assert flags["--max-model-len"] == "16384"
+    assert flags["--distributed-timeout-seconds"] == "3600"
+    assert flags["--cpu-distributed-timeout-seconds"] == "3600"
+    assert "--trust-remote-code" in flags
     recipe_doc = yaml.safe_load(recipe.read_text())
     assert "--enable-prefix-caching" not in recipe_doc["model"]["base_args"]
     assert "--load-format" not in recipe_doc["model"]["base_args"]
-    assert set(recipe_doc["ppu"]["external_env"]) == set(legacy["server_env"])
+    assert set(recipe_doc["ppu"]["external_env"]) == set(resolved_ms["server_env"])
 
     resolved_fs = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="fast_sanity"
@@ -988,19 +1019,53 @@ def test_recipe_selector_matrix_and_cli() -> None:
         ppu_e2e_select.build_recipe_matrix("unknown-model")
 
 
-@pytest.mark.parametrize("claims", [[], "legacy", [""], [" "], [1], ["same", "same"]])
-def test_replacement_policy_requires_unique_nonempty_case_ids(claims) -> None:
+@pytest.mark.parametrize("claims", [[], ["retired-case"]])
+def test_policy_rejects_removed_replacement_field(claims) -> None:
     policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
     policy["replaces_legacy_cases"] = claims
-    with pytest.raises(ValueError, match="nonempty list of unique case IDs"):
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=r"unknown key\(s\).*replaces_legacy_cases"
+    ):
         ppu_recipe.validate_policy_structure(policy, context="test policy")
 
 
-def test_replacement_policy_requires_model_sanity() -> None:
+@pytest.mark.parametrize("mode", ["default", "all", "on-change", "explicit"])
+def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
+    source = tmp_path / "candidate"
+    shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    policy_rel = "tests/ppu/policy/models/glm-5.3.yaml"
+    path = source / policy_rel
+    policy = yaml.safe_load(path.read_text())
+    case = "glm-5.3" if mode == "explicit" else ""
+    options = {
+        "default": {"pr_default": True},
+        "all": {"include_all": True},
+        "on-change": {"changed_files": [policy_rel]},
+        "explicit": {},
+    }[mode]
+
+    def select():
+        return ppu_e2e_select.build_recipe_matrix(
+            case, "fast_sanity", repo_root=source, **options
+        )
+
+    expected = select()
+    assert expected["include"]
+    policy["replaces_legacy_cases"] = ["glm-5.3-mxfp4-tp4"]
+    path.write_text(yaml.safe_dump(policy))
+    assert select() == expected
+    assert yaml.safe_load(path.read_text()) == policy
+    policy["unknown_policy_key"] = True
+    path.write_text(yaml.safe_dump(policy))
+    with pytest.raises(ppu_recipe.ValidationError, match="unknown_policy_key"):
+        select()
+
+
+def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
     policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
     del policy["tiers"]["model_sanity"]
-    with pytest.raises(ValueError, match="requires tiers.model_sanity"):
-        ppu_recipe.validate_policy_structure(policy, context="test policy")
+    ppu_recipe.validate_policy_structure(policy, context="test policy")
+    assert set(policy["tiers"]) == {"fast_sanity"}
 
 
 def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
@@ -1013,7 +1078,9 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
     pilot = yaml.safe_load((policy_dir / "glm-5.3.yaml").read_text())
     for tier in ("fast_sanity", "model_sanity"):
         single_tier = {**pilot, "tiers": {tier: pilot["tiers"][tier]}}
-        single_tier.pop("replaces_legacy_cases")
+        ppu_recipe.validate_policy_structure(
+            single_tier, context=tier, base_dir=tmp_path
+        )
         (policy_dir / f"{tier}-only.yaml").write_text(yaml.safe_dump(single_tier))
     for tier, other in (
         ("fast_sanity", "model_sanity"),
@@ -2247,7 +2314,9 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
     assert "## PR CI (`fast_sanity`)" in actual
     assert "## Nightly CI — Recipe (`model_sanity`)" in actual
     assert "## Registered Serving Presets (Benchmark & Disagg Catalog)" in actual
-    assert "## Nightly CI — Remaining Legacy Accuracy Cases" in actual
+    assert "Remaining Legacy Accuracy Cases" not in actual
+    assert "Replaces legacy" not in actual
+    assert "ppu_e2e_models.json" not in actual
     assert "`default` (none)" in actual
     assert "`tool_calling`, `reasoning`" in actual
     fast_section = actual.split("## PR CI (`fast_sanity`)", 1)[1].split(
@@ -2258,7 +2327,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
     ].split("## Registered Serving Presets (Benchmark & Disagg Catalog)", 1)[0]
     catalog_section = actual.split(
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
-    )[1].split("## Nightly CI — Remaining Legacy Accuracy Cases", 1)[0]
+    )[1]
     assert "`glm-5.3-decode`" in fast_section
     assert "`glm-5.3-decode`" not in nightly_section
     for token in (
@@ -2273,13 +2342,10 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
     ):
         assert token in catalog_section
     assert "`default` (baseline)" not in catalog_section
-    legacy_section = actual.split("## Nightly CI — Remaining Legacy Accuracy Cases", 1)[
-        1
-    ]
-    assert "| `deepseek-v4-mxfp4` |" not in legacy_section
-    assert "| `glm-5.3-mxfp4-tp4` |" not in legacy_section
-    assert "| `deepseek-v4-mxfp4-dp-ep` |" not in legacy_section
-    assert "| `deepseek-v4-int8-dp-ep` |" in legacy_section
+    for slug in ("deepseek-v4-flash", "glm-5.3", "deepseek-v4-flash-dp-ep"):
+        assert f"[`{slug}`]" in nightly_section
+    assert "eval-gsm8k" in nightly_section
+    assert "±0.02" in nightly_section
 
 
 def test_render_matrix_cli_check_passes_and_detects_drift(
@@ -3202,14 +3268,10 @@ def test_short_layer_dummy_empty_stream_content_falls_back_to_full_layers(
         )
 
 
-def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
+def test_qwen38_flash_next_tp4_and_dp_ep_recipe_contracts() -> None:
     recipe = RECIPES_DIR / "Qwen" / "Qwen3.8-Flash-Next.yaml"
     tp4_policy_path = POLICY_DIR / "models" / "qwen3.8-flash-next.yaml"
     dpep_policy_path = POLICY_DIR / "models" / "qwen3.8-flash-next-dp8-ep.yaml"
-    catalog = {
-        case["key"]: case
-        for case in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
-    }
 
     def flags(args: list[str]) -> dict[str, str | None]:
         return {name: value for name, value, _ in ppu_recipe._parse_flag_entries(args)}
@@ -3226,27 +3288,25 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
     assert "--load-format" in resolved_fs["flags"]
     assert "--speculative-config" in resolved_fs["flags"]
 
-    # TP4 Model Sanity strictly matches legacy qwen3.8-flash-next-tp4.
-    tp4_legacy = catalog["qwen3.8-flash-next-tp4"]
+    # TP4 Model Sanity retains the checkpoint and serving capability contract.
     resolved_tp4 = ppu_recipe.resolve_recipe(
         recipe, policy_path=tp4_policy_path, tier="model_sanity"
     )
-    assert resolved_tp4["ppu_count"] == tp4_legacy["ppu_count"] == 4
-    assert resolved_tp4["hf_model_id"] == tp4_legacy["model_id"]
-    assert resolved_tp4["golden_model_key"] == tp4_legacy["model_key"]
-    assert resolved_tp4["served_name"] == tp4_legacy["served_name"]
-    assert resolved_tp4["server_env"] == tp4_legacy["server_env"]
+    assert resolved_tp4["ppu_count"] == 4
+    assert resolved_tp4["hf_model_id"] == (
+        "T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-"
+        "Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    )
+    assert resolved_tp4["golden_model_key"] == "qwen3.8-flash-next"
+    assert resolved_tp4["served_name"] == "Qwen3.8-Flash-Next"
+    assert resolved_tp4["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "6000"}
     tp4_flags = flags(resolved_tp4["flags"])
-    tp4_legacy_flags = flags(tp4_legacy["server_cmd"][9:])
-    assert set(tp4_flags) == set(tp4_legacy_flags)
-    for key, value in tp4_legacy_flags.items():
-        if key.endswith("-config"):
-            assert json.loads(tp4_flags[key]) == json.loads(value)
-        else:
-            assert tp4_flags[key] == value
+    assert tp4_flags["--tensor-parallel-size"] == "4"
+    assert tp4_flags["--gpu-memory-utilization"] == "0.95"
+    assert tp4_flags["--max-num-seqs"] == "256"
+    assert "--data-parallel-size" not in tp4_flags
 
-    # DP8+EP Model Sanity strictly matches legacy qwen3.8-flash-next-dp-ep.
-    dpep_legacy = catalog["qwen3.8-flash-next-dp-ep"]
+    # DP8+EP Model Sanity uses the distinct single-node low-latency preset.
     dpep_matrix = ppu_e2e_select.build_recipe_matrix(
         "qwen3.8-flash-next-dp8-ep", "model_sanity"
     )
@@ -3264,20 +3324,38 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
         == resolved_dpep["config_digest"]
         != resolved_tp4["config_digest"]
     )
-    assert set(dpep_legacy["server_env"].items()) <= set(
-        resolved_dpep["server_env"].items()
-    )
+    assert resolved_dpep["server_env"] == {
+        "VLLM_ENGINE_READY_TIMEOUT_S": "6000",
+        "VLLM_PLE_CPU_OFFLOAD": "1",
+        "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
+    }
+    assert resolved_dpep["hf_model_id"] == resolved_tp4["hf_model_id"]
+    assert resolved_dpep["golden_model_key"] == resolved_tp4["golden_model_key"]
     assert "--tensor-parallel-size" not in resolved_dpep["flags"]
     assert "--max-num-seqs" not in resolved_dpep["flags"]
     assert resolved_dpep["flags"].count("--gpu-memory-utilization") == 1
     dpep_flags = flags(resolved_dpep["flags"])
-    dpep_legacy_flags = flags(dpep_legacy["server_cmd"][9:])
-    assert set(dpep_flags) - {"--enable-prefix-caching"} == set(dpep_legacy_flags)
-    for key, value in dpep_legacy_flags.items():
-        if key.endswith("-config"):
-            assert json.loads(dpep_flags[key]) == json.loads(value)
-        else:
-            assert dpep_flags[key] == value
+    assert dpep_flags["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in dpep_flags
+    assert dpep_flags["--all2all-backend"] == "deepep_low_latency"
+    assert dpep_flags["--gpu-memory-utilization"] == "0.9"
+    assert json.loads(dpep_flags["--engram-config"]) == {
+        "cpu_offload": True,
+        "embedding_across_dp": True,
+    }
+    for effective in (tp4_flags, dpep_flags):
+        assert effective["--max-model-len"] == "16384"
+        assert effective["--moe-backend"] == "ppu-deep-gemm"
+        assert effective["--distributed-timeout-seconds"] == "3600"
+        assert effective["--cpu-distributed-timeout-seconds"] == "3600"
+        assert effective["--tool-call-parser"] == "qwen3_xml"
+        assert effective["--reasoning-parser"] == "qwen3"
+        assert "--enable-auto-tool-choice" in effective
+        assert "--enable-prefix-caching" in effective
+        assert json.loads(effective["--speculative-config"]) == {
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+        }
 
     fast_default_keys = {
         item["key"]
@@ -3929,7 +4007,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     glm_fp8_pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
     glm_fp8_pol["variant"] = "fp8"
     glm_fp8_pol["tiers"] = {"fast_sanity": glm_fp8_pol["tiers"]["fast_sanity"]}
-    glm_fp8_pol.pop("replaces_legacy_cases", None)
+    assert set(glm_fp8_pol["tiers"]) == {"fast_sanity"}
     ppu_recipe.validate_policy_structure(
         glm_fp8_pol, context="glm_fp8_variant_control", base_dir=tmp_path
     )
@@ -6909,9 +6987,11 @@ def test_resolved_command_diff_and_pr_template(
         "Model Recipe Sign-off",
         "Resolved Command Diff",
         "HTTP 200",
-        "replaces_legacy_cases",
+        "Recipe gates & verification links",
+        "sampling contract",
     ):
         assert required in tpl
+    assert "replaces_legacy_cases" not in tpl
 
     # 6. _md_code chooses a fence longer than any embedded backtick run.
     assert ppu_recipe._md_code("a``b") == "``` a``b ```"

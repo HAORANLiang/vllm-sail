@@ -479,7 +479,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-upstream-reuse.yaml",
     }
     bare_metal_leaf_workflows = {
-        "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
     }
     k8s_leaf_scripts = set()
