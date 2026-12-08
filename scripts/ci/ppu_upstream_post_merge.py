@@ -7636,6 +7636,112 @@ def _write_probe_result(
     output_json.write_text(text, encoding="utf-8")
 
 
+_SCIPY_NUMPY_MIN_SPEC = "scipy>=1.14.1"
+_SCIPY_NUMPY_PROBE_CODE = (
+    "import importlib.metadata as md, sys\n"
+    "def _ver(pkg):\n"
+    "    try:\n"
+    "        return md.version(pkg)\n"
+    "    except md.PackageNotFoundError:\n"
+    "        return ''\n"
+    "np_v = _ver('numpy')\n"
+    "sp_v = _ver('scipy')\n"
+    "if not np_v or not sp_v:\n"
+    "    raise SystemExit(0)\n"
+    "try:\n"
+    "    import scipy.optimize  # noqa: F401\n"
+    "except Exception as exc:\n"
+    "    sys.stderr.write(f'scipy={sp_v} numpy={np_v}: {type(exc).__name__}: {exc}\\n')\n"
+    "    raise SystemExit(10)\n"
+)
+
+
+def _ensure_scipy_numpy_compat(
+    *,
+    py_exe: str,
+    cwd: Path,
+    base_env: dict[str, str],
+    eff_idx: str,
+    output_json: Path,
+    timeout_sec: int,
+) -> int:
+    """Upgrade stale pre-NumPy-2 ``scipy`` in the container if ``scipy.optimize`` fails to import."""
+    probe_env = {k: v for k, v in base_env.items() if k != "PYTHONPATH"}
+
+    def _run_probe() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [py_exe, "-c", _SCIPY_NUMPY_PROBE_CODE],
+            cwd="/tmp",
+            env=probe_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    def _fail_compat(raw_diag: str, *, is_infra: bool) -> int:
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            raw_diag,
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+        )
+        _write_probe_result(
+            output_json,
+            status="infra_error" if is_infra else "fail",
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+            is_public_plugin_interface=True,
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
+        )
+        return 2 if is_infra else 1
+
+    probe = _run_probe()
+    if probe.returncode == 0:
+        return 0
+    if probe.returncode != 10:
+        is_infra = _is_infra_process_failure(
+            probe.returncode, probe.stderr, probe.stdout
+        )
+        return _fail_compat(
+            (probe.stderr + "\n" + probe.stdout).strip()
+            or f"ERROR: scipy/numpy compatibility probe exited with rc={probe.returncode}",
+            is_infra=is_infra,
+        )
+
+    up_cmd = [py_exe, "-m", "pip", "install", "-q"]
+    if eff_idx:
+        up_cmd.extend(["--index-url", eff_idx])
+    up_cmd.extend(["--upgrade", _SCIPY_NUMPY_MIN_SPEC])
+    up_proc = _run_pip_install_with_retry(
+        up_cmd,
+        cwd=str(cwd),
+        env=base_env,
+        timeout_sec=timeout_sec,
+    )
+    if up_proc.returncode != 0:
+        is_infra = _is_infra_process_failure(
+            up_proc.returncode, up_proc.stderr, up_proc.stdout
+        )
+        return _fail_compat(
+            (up_proc.stderr + "\n" + up_proc.stdout).strip()
+            or f"ERROR: pip install --upgrade {_SCIPY_NUMPY_MIN_SPEC} exited with rc={up_proc.returncode}",
+            is_infra=is_infra,
+        )
+
+    reprobe = _run_probe()
+    if reprobe.returncode != 0:
+        is_infra = reprobe.returncode != 10 and _is_infra_process_failure(
+            reprobe.returncode, reprobe.stderr, reprobe.stdout
+        )
+        return _fail_compat(
+            (reprobe.stderr + "\n" + reprobe.stdout).strip()
+            or f"ERROR: scipy/numpy post-upgrade probe exited with rc={reprobe.returncode}",
+            is_infra=is_infra,
+        )
+    return 0
+
+
 def install_cpu_fast_check_deps(
     *,
     vllm_src: Path,
@@ -7753,6 +7859,16 @@ def install_cpu_fast_check_deps(
                         traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
+        compat_rc = _ensure_scipy_numpy_compat(
+            py_exe=py_exe,
+            cwd=sail_root,
+            base_env=base_env,
+            eff_idx=eff_idx,
+            output_json=output_json,
+            timeout_sec=timeout_sec,
+        )
+        if compat_rc != 0:
+            return compat_rc
         return 0
     except (
         subprocess.TimeoutExpired,
@@ -7912,6 +8028,17 @@ def run_cpu_bisect_probe(
                         traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
+
+            compat_rc = _ensure_scipy_numpy_compat(
+                py_exe=py_exe,
+                cwd=wt_dir,
+                base_env=base_env,
+                eff_idx=eff_idx,
+                output_json=output_json,
+                timeout_sec=timeout_sec,
+            )
+            if compat_rc != 0:
+                return compat_rc
 
             install_proc = subprocess.run(
                 [
