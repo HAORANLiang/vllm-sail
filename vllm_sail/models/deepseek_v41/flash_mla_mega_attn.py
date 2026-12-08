@@ -267,7 +267,7 @@ def _mxfp8_kv_view(cache: torch.Tensor) -> torch.Tensor:
     return cache.view(torch.float8_e4m3fn) if cache.dtype == torch.uint8 else cache
 
 
-def _call_fused(entry: str, **kwargs):
+def _call_fused(entry: str, *, metadata_context=None, **kwargs):
     """Call a fused entry point, naming the wheel requirement on a format error.
 
     A pre-PR#59 wheel hard-checks ``num_per_channels == 32`` and reports only
@@ -275,7 +275,26 @@ def _call_fused(entry: str, **kwargs):
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
     try:
-        return getattr(_fused_api(), entry)(**kwargs)
+        api = _fused_api()
+        if entry == "decode" and ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT:
+            from .fused_decode_metadata import decode_fp4_direct, fp4_direct_requested
+
+            if fp4_direct_requested(kwargs):
+                return decode_fp4_direct(api, **kwargs)
+        if (
+            entry == "decode"
+            and metadata_context is not None
+            and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE
+        ):
+            from .fused_decode_metadata import decode_with_cached_metadata
+
+            if getattr(api, "DECODE_METADATA_ABI", None) != 1:
+                logger.warning_once(
+                    "Fused attention metadata reuse requires FlashMLA metadata "
+                    "ABI 1; using uncached decode with the installed wheel."
+                )
+            return decode_with_cached_metadata(api, *metadata_context, **kwargs)
+        return getattr(api, entry)(**kwargs)
     except RuntimeError as exc:
         if kwargs.get("num_per_channels", 0) < 0 and "num_per_channels" in str(exc):
             raise RuntimeError(
@@ -771,7 +790,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 "raise the SWA packed block-stride alignment to "
                 "lcm(528,288)=3168, which can make the H64 packed decode fast "
                 "path ineligible (it requires stride_kv_s_kv == "
-                "page_block_size*528). Verify accuracy and decode latency separately for the current weight configuration."
+                "page_block_size*528). Mixed-width page padding is supported "
+                "by the H64 generic direct kernel. Verify accuracy and decode "
+                "latency separately for the current weight configuration."
             )
         if _per_token_scale():
             logger.warning_once(
@@ -1271,6 +1292,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         ``_nvfp4_kv`` pinned during construction. Non-INT8 weights default to
         528B MXFP8.
         """
+        from vllm.forward_context import get_forward_context
+
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
@@ -1320,6 +1343,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
         out_data, out_sf, _lse = _call_fused(
             "decode",
+            metadata_context=(
+                get_forward_context(),
+                id(self),
+                self._decode_metadata_source_key(flashmla_metadata, swa_metadata),
+            ),
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
             token_positions=positions_int32,
@@ -1343,6 +1371,23 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # shared step buffer, so copy this segment in (layouts match; strides
         # may differ per alignment, copy_ handles that element-wise).
         self._store_attn_output(out, out_data, out_sf)
+
+    def _decode_metadata_source_key(self, flashmla_metadata, swa_metadata):
+        """Identify the inputs that produce this layer's compressed lengths."""
+        if self.compress_ratio == 0:
+            return None
+        from .fused_decode_metadata import tensor_key
+
+        return (
+            self.index_source_layer_id,
+            self.kv_source_layer_id,
+            tensor_key(self.topk_indices_buffer),
+            tensor_key(swa_metadata.token_to_req_indices),
+            tensor_key(swa_metadata.is_valid_token),
+            tensor_key(flashmla_metadata.block_table),
+            flashmla_metadata.block_size // self.compress_ratio,
+            swa_metadata.num_decodes,
+        )
 
     def _forward_prefill_mega(
         self,
