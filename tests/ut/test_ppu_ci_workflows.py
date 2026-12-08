@@ -82,12 +82,128 @@ def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
         )
 
 
-def test_ppu_jobs_use_hosted_build_and_self_hosted_runtime_runners():
-    assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "ubuntu-24.04"
+def _resolve_job_runner_labels(job: dict) -> list[str]:
+    if "runs-on" not in job:
+        return []
+    raw_runs_on = job["runs-on"]
+    raw_labels: list[object]
+    if isinstance(raw_runs_on, dict):
+        raw_labels = list(raw_runs_on.get("labels") or [])
+    elif isinstance(raw_runs_on, list):
+        raw_labels = list(raw_runs_on)
+    else:
+        raw_labels = [raw_runs_on]
+
+    matrix = job.get("strategy", {}).get("matrix", {})
+    matrix_vars: dict[str, list[object]] = {}
+    if isinstance(matrix, dict):
+        for key, value in matrix.items():
+            if key in {"include", "exclude"}:
+                continue
+            if isinstance(value, list):
+                matrix_vars.setdefault(key, []).extend(value)
+        for row in matrix.get("include") or []:
+            if isinstance(row, dict):
+                for key, value in row.items():
+                    matrix_vars.setdefault(key, []).append(value)
+
+    resolved: list[str] = []
+    for entry in raw_labels:
+        assert isinstance(entry, str), f"unsupported runs-on entry: {entry!r}"
+        expr = re.fullmatch(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", entry.strip())
+        if expr is not None:
+            key = expr.group(1)
+            values = matrix_vars.get(key)
+            assert values, f"unresolvable matrix runner expression: {entry}"
+            for value in values:
+                assert isinstance(value, str) and "${{" not in value, (
+                    f"invalid matrix runner value: {value!r}"
+                )
+                resolved.append(value)
+            continue
+        assert "${{" not in entry, f"unresolvable dynamic runs-on expression: {entry}"
+        resolved.append(entry)
+    return resolved
+
+
+def _assert_job_runner_policy(job: dict, job_id: str, *, allow_hosted: bool) -> None:
+    labels = _resolve_job_runner_labels(job)
+    if not allow_hosted:
+        assert not {"ubuntu-latest", "ubuntu-24.04"}.intersection(labels), job_id
+    if "ubuntu-slim" in labels:
+        assert 0 < job.get("timeout-minutes", 0) <= 15, job_id
+        assert not any(
+            step.get("uses", "").startswith("actions/setup-python@")
+            for step in job["steps"]
+        ), job_id
+
+
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
+def test_workflow_runner_policy(path):
+    for job_id, job in workflow(path.name)["jobs"].items():
+        _assert_job_runner_policy(job, job_id, allow_hosted=(path.name == "ut.yaml"))
+
+
+def test_workflow_runner_policy_rejects_matrix_runner_bypasses():
+    valid_slim = {
+        "runs-on": "${{ matrix.runner }}",
+        "timeout-minutes": 15,
+        "strategy": {"matrix": {"runner": ["ubuntu-slim", "sail-cluster"]}},
+        "steps": [{"run": "python3 --version"}],
+    }
+    _assert_job_runner_policy(valid_slim, "valid", allow_hosted=False)
+
+    hosted_matrix = {
+        **valid_slim,
+        "strategy": {"matrix": {"runner": ["sail-cluster", "ubuntu-latest"]}},
+    }
+    with pytest.raises(AssertionError, match="hosted_matrix"):
+        _assert_job_runner_policy(hosted_matrix, "hosted_matrix", allow_hosted=False)
+
+    hosted_2404_matrix = {
+        **valid_slim,
+        "strategy": {"matrix": {"runner": ["ubuntu-24.04"]}},
+    }
+    with pytest.raises(AssertionError, match="hosted_2404"):
+        _assert_job_runner_policy(hosted_2404_matrix, "hosted_2404", allow_hosted=False)
+
+    over_timeout_slim = {
+        **valid_slim,
+        "timeout-minutes": 16,
+        "strategy": {"matrix": {"runner": ["ubuntu-slim"]}},
+    }
+    with pytest.raises(AssertionError, match="over_timeout"):
+        _assert_job_runner_policy(over_timeout_slim, "over_timeout", allow_hosted=False)
+
+    setup_python_slim = {
+        **valid_slim,
+        "strategy": {"matrix": {"runner": ["ubuntu-slim"]}},
+        "steps": [{"uses": "actions/setup-python@v5"}],
+    }
+    with pytest.raises(AssertionError, match="setup_py_slim"):
+        _assert_job_runner_policy(
+            setup_python_slim, "setup_py_slim", allow_hosted=False
+        )
+
+    unresolvable_dynamic = {
+        "runs-on": "${{ inputs.runner }}",
+        "timeout-minutes": 10,
+        "steps": [{"run": "true"}],
+    }
+    with pytest.raises(AssertionError, match="unresolvable dynamic runs-on"):
+        _assert_job_runner_policy(
+            unresolvable_dynamic, "dynamic_expr", allow_hosted=False
+        )
+
+
+def test_ppu_jobs_use_cluster_builds_and_slim_preparation():
+    assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "sail-cluster"
     assert (
-        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"]
-        == "ubuntu-latest"
+        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"] == "ubuntu-slim"
     )
+    canary = workflow("upstream-canary.yaml")["jobs"]["cpu-fast-check"]
+    assert canary["runs-on"] == "sail-cluster"
+    assert canary["env"]["MAX_JOBS"] == canary["env"]["CARGO_BUILD_JOBS"] == "16"
     assert (
         workflow("_ppu-ops-tests.yaml")["jobs"]["ops-tests"]["runs-on"] == "8-ppu-m890p"
     )
@@ -421,7 +537,7 @@ def test_pr_pipeline_structure():
         "gate",
     }
     runtime = jobs["runtime-image"]
-    assert runtime["runs-on"] == "ubuntu-latest"
+    assert runtime["runs-on"] == "ubuntu-slim"
     assert runtime["timeout-minutes"] == 10
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
@@ -462,7 +578,7 @@ def test_pr_pipeline_structure():
     ]
     assert "always()" in jobs["gate"]["if"]
     assert "ci-preview" in jobs["gate"]["if"]
-    assert jobs["gate"]["runs-on"] == "ubuntu-latest"
+    assert jobs["gate"]["runs-on"] == "ubuntu-slim"
     gate = jobs["gate"]["steps"][0]
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
@@ -777,8 +893,11 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
     }
     assert call["inputs"]["resolve_native_donors"]["type"] == "boolean"
     assert call["inputs"]["resolve_native_donors"]["default"] is False
+    assert call["inputs"]["diagnostics_mode"]["type"] == "string"
+    assert call["inputs"]["diagnostics_mode"]["default"] == "public"
+    assert not call["inputs"]["diagnostics_mode"].get("required", False)
     for key, value in call["inputs"].items():
-        if key == "resolve_native_donors":
+        if key in {"resolve_native_donors", "diagnostics_mode"}:
             continue
         assert value["type"] == "string"
         assert value["default"] == ""
@@ -809,6 +928,28 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         "tag": "${{ steps.source.outputs.tag }}",
     }
     assert "if" not in build
+    build_step = next(
+        step
+        for step in build["steps"]
+        if step.get("name") == "Build or repackage wheels"
+    )
+    assert (
+        build_step["env"]["VLLM_SAIL_SANITIZE_PUBLIC_BUILD"]
+        == "${{ inputs.diagnostics_mode == 'public' && '1' || '0' }}"
+    )
+    raw_diag = next(
+        step
+        for step in build["steps"]
+        if step.get("name") == "Upload build diagnostics"
+    )
+    pub_diag = next(
+        step
+        for step in build["steps"]
+        if step.get("name") == "Upload sanitized public build diagnostics"
+    )
+    assert "inputs.diagnostics_mode != 'public'" in raw_diag["if"]
+    assert "inputs.diagnostics_mode == 'public'" in pub_diag["if"]
+    assert pub_diag["with"]["path"] == "artifacts/build-manifest.txt"
     image_id = next(
         step for step in build["steps"] if step.get("id") == "build-image-id"
     )
@@ -2107,12 +2248,11 @@ def test_accuracy_nightly_routes_selected_models(
 
 def test_nightly_select_installs_recipe_dependencies_when_enabled():
     steps = workflow("ppu-accuracy-nightly.yaml")["jobs"]["select"]["steps"]
-    for step in steps:
-        if (
-            step.get("uses", "").startswith("actions/setup-python@")
-            or step.get("name") == "Install Recipe selector dependency"
-        ):
-            assert step["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
+    install = next(
+        s for s in steps if s.get("name") == "Install Recipe selector dependency"
+    )
+    assert install["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
+    assert "PyYAML==6.0.3" in install["run"]
 
 
 def test_light_perf_artifact_upload_precedes_failed_verdict():
@@ -4717,10 +4857,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
                 assert int(kv["queue_s"]) > 0
 
 
-def test_ppu_gate_avoids_hosted_runner_queue_except_when_skip_ppu_is_set(build_jobs):
-    assert build_jobs["gate"]["runs-on"] == "ubuntu-latest"
-
-
 def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     cfg = workflow("recipe-validate.yaml")
     assert cfg["permissions"] == {"contents": "read"}
@@ -4758,7 +4894,13 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         assert not _matches_pr_paths(should_skip), should_skip
 
     job = cfg["jobs"]["validate"]
-    assert job["runs-on"] == "ubuntu-latest"
+    assert job["runs-on"] == "ubuntu-slim"
+    assert job["timeout-minutes"] <= 15
+    assert "container" not in job
+    assert not any(
+        step.get("uses", "").startswith("actions/setup-python@")
+        for step in job["steps"]
+    )
     checkout = checkouts(job)[0]
     assert checkout["with"]["fetch-depth"] == 0
     assert checkout["with"]["persist-credentials"] is False
@@ -5521,8 +5663,8 @@ def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
 
 def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_invariants():
     ppu_ci = workflow("ppu-build-and-test.yaml")
-    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-latest"
-    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-latest"
+    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-slim"
+    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-slim"
     ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
     assert "8-ppu-m890p" not in ppu_ci_text
 

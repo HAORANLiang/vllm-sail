@@ -68,6 +68,7 @@ def test_release_workflow_prepares_the_matrix_stack_before_building(release_work
     jobs = release_workflow["jobs"]
     prepare = jobs["prepare"]
     build = jobs["build-wheels"]
+    assert build["runs-on"] == "sail-cluster"
     for key in ("sdk_url", "pccl_url"):
         assert prepare["outputs"][key] == "${{ steps.plan.outputs." + key + " }}"
         assert build["env"][key.upper()] == "${{ needs.prepare.outputs." + key + " }}"
@@ -245,7 +246,7 @@ def test_build_script_caps_parallelism_to_avoid_oom() -> None:
     assert 'BUILD_JOBS="${BUILD_JOBS:-' in text
 
 
-def test_build_workflow_is_call_only_on_github_hosted_runner() -> None:
+def test_build_workflow_is_call_only_on_sail_cluster() -> None:
     import yaml
 
     text = WORKFLOW.read_text()
@@ -253,9 +254,7 @@ def test_build_workflow_is_call_only_on_github_hosted_runner() -> None:
     assert "workflow_dispatch:" not in text
     assert "pull_request:" not in text
     assert "push:" not in text
-    # The CUDA-free wheel build runs in its pinned container on a GitHub-hosted
-    # runner; scarce PPU runners are reserved for runtime validation.
-    assert "runs-on: ubuntu-24.04" in text
+    assert "runs-on: sail-cluster" in text
     assert "ppu-scheduler-action" not in text
     assert "contents: read" in text
 

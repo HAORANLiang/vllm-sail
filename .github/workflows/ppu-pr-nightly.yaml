@@ -32,7 +32,7 @@ jobs:
   validate:
     name: Verify PR Nightly request
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
   select:
     name: Resolve requested Nightly cases
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
       contents: read
@@ -68,10 +68,7 @@ jobs:
           ref: ${{ inputs.head_sha }}
           path: candidate
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --no-cache-dir PyYAML==6.0.3
+      - run: python3 -m pip install --no-cache-dir --break-system-packages PyYAML==6.0.3
       - name: Resolve requested cases from the verified candidate
         id: select
         env:
@@ -80,7 +77,7 @@ jobs:
           RECIPE_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
         run: |
           test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
-          python -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
+          python3 -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build the PR head wheels
@@ -118,7 +115,7 @@ jobs:
     name: Report the Nightly results
     needs: [validate, select, build, recipe]
     if: always() && needs.validate.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read

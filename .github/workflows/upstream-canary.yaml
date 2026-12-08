@@ -54,7 +54,7 @@ jobs:
   route:
     name: Poll upstream & select gear
     if: ${{ github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     outputs:
       selected_gear: ${{ steps.route.outputs.selected_gear }}
@@ -440,7 +440,7 @@ jobs:
         ((needs.route.outputs.run_cpu == 'true' || needs.route.outputs.run_ppu == 'true') &&
          needs.build.result != 'success' && needs.build.result != 'skipped')
       )
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 60
     outputs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
@@ -449,6 +449,8 @@ jobs:
       image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+      MAX_JOBS: "16"
+      CARGO_BUILD_JOBS: "16"
       TARGET_SHA: ${{ needs.route.outputs.target_sha }}
       LAST_GREEN_SHA: ${{ needs.route.outputs.last_green_sha }}
       FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
@@ -1133,7 +1135,7 @@ jobs:
       inputs.ops_image != '' &&
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -1236,7 +1238,7 @@ jobs:
     if: >-
       needs.route.outputs.selected_gear == 'daily_pin_bump' &&
       needs.route.outputs.target_sha != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     permissions:
       contents: write
@@ -1459,7 +1461,7 @@ jobs:
       - rc-ops-select
       - rc-ops-tests
       - daily-pin-bump
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     permissions:
       contents: read

@@ -53,7 +53,7 @@ jobs:
     if: >-
       ${{ (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       (!inputs.pr_mode || (inputs.recipe_matrix || '') == '') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.select.outputs.recipe_matrix }}
@@ -100,6 +100,9 @@ jobs:
           elif [[ "$PR_MODE" == true && -z "${MODELS}" ]] &&
                grep -Fq -- '--pr-default' scripts/ci/ppu_e2e_select.py; then
             extra_args+=(--pr-default)
+          fi
+          if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+            python3 -m pip install --quiet --break-system-packages --no-cache-dir PyYAML==6.0.3
           fi
           python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"

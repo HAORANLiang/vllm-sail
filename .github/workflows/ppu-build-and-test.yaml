@@ -91,7 +91,7 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     env:
       GIT_CONFIG_NOSYSTEM: "1"
@@ -294,9 +294,16 @@ jobs:
           py_bin="python3"
           if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
             venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
-            python3 -m venv "$venv_dir"
-            "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML
-            py_bin="$venv_dir/bin/python"
+            if python3 -m venv "$venv_dir" &&
+               "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML==6.0.3; then
+              py_bin="$venv_dir/bin/python"
+            else
+              # -I ignores user site-packages. Install into the system interpreter,
+              # outside both checkouts, when the runner cannot bootstrap a venv.
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --break-system-packages --no-cache-dir PyYAML==6.0.3)
+            fi
           fi
           matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --hardware all --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
@@ -501,7 +508,7 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Require every PPU stage to succeed

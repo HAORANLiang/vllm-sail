@@ -360,7 +360,7 @@ def test_evaluator_requires_dataset_environment_without_hardcoded_paths() -> Non
 def test_model_workflow_is_call_only_and_uses_docker_runner() -> None:
     workflow = _workflow(MODEL_WORKFLOW)
     assert set(workflow[True]) == {"workflow_call"}
-    assert workflow["jobs"]["prepare"]["runs-on"] == "ubuntu-latest"
+    assert workflow["jobs"]["prepare"]["runs-on"] == "ubuntu-slim"
     e2e = workflow["jobs"]["e2e"]
     assert e2e["runs-on"] == "sail-cluster"
     assert e2e["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
