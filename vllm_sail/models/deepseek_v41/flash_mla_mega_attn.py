@@ -12,10 +12,12 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 * kernel entry points come from ``flash_mla`` (lazy import; a baseline wheel
   without the fused API never breaks module import or the selector);
 * the PPU API allocates and *returns* ``(out_fp8, out_sf, ...)`` instead of
-  writing in place into caller-provided buffers, so results are copied into
-  the pre-allocated ``QuantizedActivation`` token slices (``copy_`` is
-  element-correct even when the per-chunk aligned strides differ). The scale
-  format follows the loaded ``wo_a`` or the existing
+  writing in place into caller-provided buffers. Unpadded, decode-only steps
+  hand those tensors directly to ``wo_a`` in eager execution and full CUDA
+  graphs. With FlashMLA ``PREFILL_OUTPUT_ABI=1``, prefill writes directly to
+  caller-owned data/scale slices, including mixed batches, padded steps and
+  partial graphs. Older wheels retain the prefill copy path. The scale format
+  follows the loaded ``wo_a`` or the existing
   ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` override;
 * ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (identical metadata and KV
   geometry per upstream's own note) and ``packed_kv_cache_dtype`` defaults to
@@ -447,7 +449,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         positions: torch.Tensor,
         output: QuantizedActivation,
     ) -> None:
-        """Upstream fused forward with PPU zeroing of the DP padding tail.
+        """Reuse whole decode outputs, otherwise fill the caller's buffers.
 
         PR#355 zeroed the DP-synchronized padding tail on the non-mega
         FlashMLA path (vllm_sail/models/deepseek_v41/flashmla.py), but this
@@ -462,19 +464,58 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         (hggcErrorLaunchFailure). Clear both the data and the scale tail
         here, mirroring PR#355 for the QuantizedActivation layout.
         """
+        from vllm.forward_context import get_forward_context
+
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        if current_platform.is_ppu() and isinstance(metadata, dict):
+            swa = metadata.get(self.swa_cache_layer.prefix)
+            if (
+                swa is not None
+                and swa.num_prefill_tokens == 0
+                and swa.num_decode_tokens > 0
+                and swa.num_decode_tokens == q.shape[0] == output.data.shape[0]
+                and self._can_rebind_decode_output(context)
+            ):
+                assert q.shape[1] == self.padded_heads
+                compressed = (
+                    metadata.get(self.compressed_cache_prefix)
+                    if self.compressed_cache_prefix is not None
+                    else None
+                )
+                # Mutate the *whole* activation wrapper the caller passes to
+                # _o_proj, not the temporary wrapper made by _token_slice.
+                # Full graphs capture the producer and consumer together;
+                # their allocator owns these returned tensors across replay.
+                output.data, output.scale = self._forward_decode_mega(
+                    q, positions, compressed, swa, None
+                )
+                return
+
         super().forward_mqa(q, kv, positions, output)
         if not current_platform.is_ppu():
             return
 
-        from vllm.forward_context import get_forward_context
-
-        metadata = get_forward_context().attn_metadata
         if isinstance(metadata, dict):
             swa = metadata.get(self.swa_cache_layer.prefix)
             if swa is not None:
                 num_tokens = swa.num_decode_tokens + swa.num_prefill_tokens
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
+
+    @staticmethod
+    def _can_rebind_decode_output(context) -> bool:
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+        from vllm.config import CUDAGraphMode
+
+        # An eager segment in a partial graph is replayed without rerunning
+        # the Python _o_proj caller. Rebinding here would leave that captured
+        # consumer reading the old buffers. Also reject a breakable capture
+        # with mode NONE (used by direct capture clients).
+        mode = context.cudagraph_runtime_mode
+        return mode == CUDAGraphMode.FULL or (
+            mode == CUDAGraphMode.NONE and BreakableCUDAGraphCapture.current() is None
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -768,9 +809,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         positions_int32: torch.Tensor,
         flashmla_metadata,
         swa_metadata,
-        out,
-    ) -> None:
-        """Fused decode over the paged records, copied into ``out``.
+        out: QuantizedActivation | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Fused decode; return its buffers when the whole step can use them.
 
         The SWA cache is always the 528B V4.1 MXFP8 record; the compressed
         (extra) cache is 528B by default and 288B NVFP4 when
@@ -833,9 +874,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             extra_indices_in_kvcache=extra_idx,
             extra_topk_length=extra_len,
         )
-        # The PPU API allocates its outputs; the contract with _o_proj is the
-        # shared step buffer, so copy this segment in (layouts match; strides
-        # may differ per alignment, copy_ handles that element-wise).
+        if out is None:
+            return out_fp8, out_sf
+        # A segment of a mixed/padded step or an eager graph break must fill
+        # the shared step buffer. Strides may differ per alignment; copy_
+        # handles that element-wise.
         out.data.copy_(out_fp8)
         out.scale.copy_(out_sf)
 
@@ -848,7 +891,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
+        """Fused prefill over gathered bf16 KV into caller-owned token slices.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
         workspace and index combining); only the kernel call and the output
@@ -880,6 +923,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             has_compressed=not swa_only,
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
+        writes_output = getattr(_fused_api(), "PREFILL_OUTPUT_ABI", None) == 1
+        if not writes_output:
+            logger.info_once(
+                "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
+                "prefill retains output copies. Install a FlashMLA wheel with "
+                "caller-owned prefill output support to remove them."
+            )
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
         for chunk_start, chunk_end, chunk_n, chunk_m in chunk_plan:
@@ -955,6 +1005,16 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 d_v=_HEAD_DIM_V,
                 attn_sink=self.attn_sink,
                 topk_length=combined_lens,
+                **(
+                    {"out_data": chunk_out.data, "out_scale": chunk_out.scale}
+                    if writes_output
+                    else {}
+                ),
             )
-            chunk_out.data.copy_(out_fp8)
-            chunk_out.scale.copy_(out_sf)
+            # The output ABI writes the original allocation, not a rebound
+            # _token_slice wrapper. Every chunk owns a disjoint row range;
+            # mixed decode rows and DP padding are left to forward_mqa. This
+            # also preserves the addresses captured by a later graph segment.
+            if not writes_output:
+                chunk_out.data.copy_(out_fp8)
+                chunk_out.scale.copy_(out_sf)
