@@ -48,6 +48,8 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_FUSED_RMSNORM_QUANT` | `0` | `0`, `1` | `VLLM_PPU_FUSED_RMSNORM_QUANT` | Enable supported fused RMSNorm and quantization paths. |
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | `0`, `1` | `VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT` | Enable the optimized token-group quantization path. |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | `0`, `1` | `VLLM_PPU_USE_TRITON_INT8_QUANT` | Use Triton dynamic per-token INT8 activation quantization. |
+| `VLLM_SAIL_FUSED_ATTN_METADATA_CACHE` | `1` | `0`, `1` | `VLLM_PPU_FUSED_ATTN_METADATA_CACHE` | Reuse FlashMLA decode schedules within a forward when metadata ABI 1 is available. |
+| `VLLM_SAIL_FUSED_ATTN_FP4_DIRECT` | `0` | `0`, `1` | `VLLM_PPU_FUSED_ATTN_FP4_DIRECT` | Require the metadata-free H64 FP4 decode path for supported M890 query geometry. |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | `0`, `1` | — | Use DeepEP low-latency deferred receive hook; `0` selects the event-based fallback (shared upstream name). |
 
 ## DeepSeek V4.1
