@@ -96,7 +96,9 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     modules(
         "vllm.platforms",
         current_platform=SimpleNamespace(
-            is_ppu=lambda: platform.ppu, is_device_capability=lambda cap: False
+            is_ppu=lambda: platform.ppu,
+            is_device_capability=lambda cap: False,
+            get_device_name=lambda index: "ZW-M890P" if index == 0 else "PPU-ZW810E",
         ),
     )
     modules("torch", int8="int8")
@@ -122,6 +124,7 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     kernel = modules(
         "vllm.models.deepseek_v41.common.engram",
         _engram_lookup_kernel=lambda: None,
+        _engram_lookup_thresholds=lambda device: (123, None),
         ParallelEngramEmbedding=type("Embedding", (), {"lookup": lambda *args: None}),
     )
     path = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
@@ -130,6 +133,13 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     assert kernel._engram_lookup_kernel is patch._engram_lookup_kernel
     marker = getattr(patch._create_embedding, patch.PATCH_MARKER)
     assert marker[f"{patch._FACTORY}.Engram._create_embedding"] is original_factory
+    from collections import namedtuple
+
+    Device = namedtuple("Device", "index")
+    assert kernel._engram_lookup_thresholds(Device(0)) == (123, 4096)
+    assert kernel._engram_lookup_thresholds(Device(None)) == (123, 4096)
+    assert kernel._engram_lookup_thresholds(Device(1)) == (123, None)
+
     layout = SimpleNamespace(
         layer_ids=[1, 14],
         num_embeddings=[10, 20],
@@ -143,6 +153,8 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
         ((20, 256, (8, 12)), {"cpu_offload": True, "dp_shared_memory": False})
     ]
     platform.ppu = False
+    kernel._engram_lookup_thresholds.cache_clear()
+    assert kernel._engram_lookup_thresholds(Device(0)) == (123, None)
     assert embedding._create_embedding(layout, 1) is original
     with pytest.raises(RuntimeError, match="already patched"):
         load_patch(path)
