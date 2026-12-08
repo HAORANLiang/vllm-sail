@@ -32,7 +32,12 @@ jobs:
   validate:
     name: Verify PR Nightly request
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read
@@ -51,7 +56,12 @@ jobs:
   select:
     name: Resolve requested Nightly cases
     needs: validate
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     permissions:
       contents: read
@@ -68,7 +78,34 @@ jobs:
           ref: ${{ inputs.head_sha }}
           path: candidate
           persist-credentials: false
-      - run: python3 -m pip install --no-cache-dir --break-system-packages PyYAML==6.0.3
+      - run: |
+          set -euo pipefail
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            if python3 -m pip --version >/dev/null 2>&1; then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
+          fi
+          python3 -I -c 'import yaml'
       - name: Resolve requested cases from the verified candidate
         id: select
         env:
@@ -76,7 +113,8 @@ jobs:
           CASE_ID: ${{ inputs.case_id }}
           RECIPE_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
+          candidate_dir="$(realpath candidate)"
+          test "$(git -c safe.directory="$candidate_dir" -C "$candidate_dir" rev-parse HEAD)" = "$HEAD_SHA"
           python3 -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
 
   build:
@@ -115,7 +153,12 @@ jobs:
     name: Report the Nightly results
     needs: [validate, select, build, recipe]
     if: always() && needs.validate.result == 'success'
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read

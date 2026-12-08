@@ -54,7 +54,12 @@ jobs:
   route:
     name: Poll upstream & select gear
     if: ${{ github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true' }}
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     outputs:
       selected_gear: ${{ steps.route.outputs.selected_gear }}
@@ -1461,7 +1466,12 @@ jobs:
       - rc-ops-select
       - rc-ops-tests
       - daily-pin-bump
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     permissions:
       contents: read

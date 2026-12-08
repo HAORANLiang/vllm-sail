@@ -50,6 +50,12 @@ def checkouts(job):
     ]
 
 
+def _assert_cluster_runner_container(job):
+    assert job["runs-on"] == "sail-cluster"
+    assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert job["defaults"] == {"run": {"shell": "bash"}}
+
+
 @pytest.mark.parametrize(
     "name,job_id,ref",
     [
@@ -61,7 +67,11 @@ def checkouts(job):
 )
 def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     job = workflow(name)["jobs"][job_id]
-    assert job["runs-on"] == "ubuntu-slim"
+    if name == "notify-ci-authorized.yml":
+        assert job["runs-on"] == "ubuntu-slim"
+        assert "container" not in job
+    else:
+        _assert_cluster_runner_container(job)
     assert job["timeout-minutes"] <= 15
     assert len(checkouts(job)) == 1
     checkout = checkouts(job)[0]
@@ -204,10 +214,10 @@ def test_workflow_runner_policy_rejects_matrix_runner_bypasses():
         )
 
 
-def test_ppu_jobs_use_cluster_builds_and_slim_preparation():
+def test_ppu_jobs_use_cluster_builds_and_preparation():
     assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "sail-cluster"
-    assert (
-        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"] == "ubuntu-slim"
+    _assert_cluster_runner_container(
+        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]
     )
     canary = workflow("upstream-canary.yaml")["jobs"]["cpu-fast-check"]
     assert canary["runs-on"] == "sail-cluster"
@@ -223,6 +233,75 @@ def test_ppu_jobs_use_cluster_builds_and_slim_preparation():
         job = workflow(filename)["jobs"][job_id]
         assert job["runs-on"] == "sail-cluster"
         assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+
+
+def _assert_apt_install_with_proxy_retry(script, package):
+    commands = " ".join(script.replace("\\\n", " ").split())
+    no_proxy = "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY"
+    for args in ("update -qq", f"install -y --no-install-recommends {package}"):
+        apt = f"DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get {args}"
+        assert f'{apt} || {no_proxy} "${{apt_prefix[@]}}" {no_proxy} {apt}' in commands
+
+
+def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
+    migrated = {
+        "ppu-pr-ci.yaml": ("validate", "report"),
+        "ppu-build-and-test.yaml": ("runtime-image", "gate"),
+        "ppu-pr-nightly.yaml": ("validate", "select", "report"),
+        "ppu-accuracy-nightly.yaml": ("select", "notify-summary"),
+        "_ppu-model-tests.yaml": ("prepare",),
+        "_ppu-recipe-fast-sanity.yaml": ("prepare",),
+        "_ppu-recipe-model-sanity.yaml": ("prepare",),
+        "upstream-canary.yaml": ("route", "publish-and-triage"),
+        "recipe-validate.yaml": ("validate",),
+        "run-ci-command.yml": ("command",),
+    }
+    jobs = {name: workflow(name)["jobs"] for name in migrated}
+    for name, job_ids in migrated.items():
+        for job_id in job_ids:
+            job = jobs[name][job_id]
+            _assert_cluster_runner_container(job)
+            assert 0 < job["timeout-minutes"] <= 15, (name, job_id)
+
+    for name, job_id in (
+        ("ppu-build-and-test.yaml", "runtime-image"),
+        ("ppu-pr-nightly.yaml", "select"),
+        ("ppu-accuracy-nightly.yaml", "select"),
+        ("_ppu-recipe-fast-sanity.yaml", "prepare"),
+        ("_ppu-recipe-model-sanity.yaml", "prepare"),
+        ("recipe-validate.yaml", "validate"),
+    ):
+        (install,) = (
+            step["run"]
+            for step in jobs[name][job_id]["steps"]
+            if "PyYAML==6.0.3" in step.get("run", "")
+        )
+        _assert_apt_install_with_proxy_retry(install, "python3-yaml")
+        python = '"$py_bin"' if job_id == "runtime-image" else "python3"
+        assert f"{python} -I -c 'import yaml'" in install.rpartition("python3-yaml")[2]
+
+    steps = jobs["ppu-accuracy-nightly.yaml"]["notify-summary"]["steps"]
+    names = [step.get("name") for step in steps]
+    ensure_index = names.index("Ensure gh CLI")
+    assert names[ensure_index + 1] == "Send one Markdown notification"
+    ensure = steps[ensure_index]
+    assert ensure["if"] == "steps.configured.outputs.enabled == 'true'"
+    assert not ensure.get("env")
+    assert "command -v gh" in ensure["run"]
+    _assert_apt_install_with_proxy_retry(ensure["run"], "gh")
+    assert ensure["run"].rstrip().endswith("gh --version")
+
+    retained = {
+        "release.yaml": ("prepare", "publish-github-release"),
+        "nightly-wheels.yaml": ("prepare", "downloads"),
+        "ppu-accuracy-nightly.yaml": ("dispatch-release",),
+        "notify-ci-authorized.yml": ("notify",),
+        "upstream-canary.yaml": ("daily-pin-bump", "rc-ops-select"),
+    }
+    for name, job_ids in retained.items():
+        hosted_jobs = workflow(name)["jobs"]
+        for job_id in job_ids:
+            assert hosted_jobs[job_id]["runs-on"] == "ubuntu-slim", (name, job_id)
 
 
 def test_controller_filters_comments_serializes_all_commands_and_reports_failure():
@@ -500,6 +579,114 @@ def test_sha_verification_allows_different_owner_but_rejects_wrong_sha(
         assert not result.stderr
 
 
+def _different_owner_env(cwd, *git_options):
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "",
+    }
+    untrusted = subprocess.run(
+        ["git", *git_options, "rev-parse", "HEAD"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert untrusted.returncode != 0
+    assert "dubious ownership" in untrusted.stderr
+    return env
+
+
+def test_pr_nightly_candidate_sha_check_allows_different_owner_and_rejects_wrong_sha(
+    tmp_path,
+):
+    candidate = tmp_path / "candidate"
+    subprocess.run(["git", "init", "-q", str(candidate)], check=True)
+    sha = "a" * 40
+    (candidate / ".git" / "HEAD").write_text(sha + "\n")
+    env = _different_owner_env(tmp_path, "-C", "candidate")
+
+    steps = workflow("ppu-pr-nightly.yaml")["jobs"]["select"]["steps"]
+    run = next(step["run"] for step in steps if step.get("id") == "select")
+    verify = run[: run.index("python3 -m scripts.ci.ppu_pr_nightly")]
+    assert "safe.directory" in verify
+    for expected, returncode in ((sha, 0), ("b" * 40, 1)):
+        result = subprocess.run(
+            ["bash", "-e", "-c", verify],
+            cwd=tmp_path,
+            env={**env, "HEAD_SHA": expected},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == returncode, result.stderr
+        assert not result.stderr
+
+
+def test_recipe_validate_changed_model_paths_allows_different_owner(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    recipe_path = "tests/ppu/recipes/demo.yaml"
+    (repo / recipe_path).parent.mkdir(parents=True)
+    (repo / recipe_path).write_text("name: demo\n")
+    git("add", recipe_path)
+    git("commit", "--no-gpg-sign", "-qm", "add demo recipe")
+
+    env = {**_different_owner_env(repo), "BASE_SHA": base_sha}
+    untrusted = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            f"{base_sha}...HEAD",
+            "--",
+            "tests/ppu/recipes",
+            "tests/ppu/policy",
+            "tests/e2e/models",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert untrusted.returncode != 0
+    # Some Git versions treat an untrusted repo as absent and fall back to --no-index.
+    assert (
+        "dubious ownership" in untrusted.stderr
+        or "not a git repository" in untrusted.stderr.lower()
+        or "--no-index" in untrusted.stderr.lower()
+    )
+
+    steps = workflow("recipe-validate.yaml")["jobs"]["validate"]["steps"]
+    run = next(
+        step["run"] for step in steps if "ppu_recipe.py diff" in step.get("run", "")
+    )
+    block = re.search(r'^repo_dir=.*?^changed_model_paths=.*?\)"$', run, re.M | re.S)
+    assert block is not None
+    assert "safe.directory" in block[0]
+    command = block[0] + '\nprintf "%s\\n" "$changed_model_paths"'
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", command],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{recipe_path}\n"
+
+
 def test_pr_pipeline_structure():
     config = workflow("ppu-build-and-test.yaml")
     assert set(config[True]) == {"workflow_call", "pull_request"}
@@ -546,7 +733,7 @@ def test_pr_pipeline_structure():
         "gate",
     }
     runtime = jobs["runtime-image"]
-    assert runtime["runs-on"] == "ubuntu-slim"
+    _assert_cluster_runner_container(runtime)
     assert runtime["timeout-minutes"] == 10
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
@@ -587,7 +774,7 @@ def test_pr_pipeline_structure():
     ]
     assert "always()" in jobs["gate"]["if"]
     assert "ci-preview" in jobs["gate"]["if"]
-    assert jobs["gate"]["runs-on"] == "ubuntu-slim"
+    _assert_cluster_runner_container(jobs["gate"])
     gate = jobs["gate"]["steps"][0]
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
@@ -2729,6 +2916,7 @@ def test_nightly_select_installs_recipe_dependencies_when_enabled():
     )
     assert install["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
     assert "PyYAML==6.0.3" in install["run"]
+    assert "python3-yaml" in install["run"]
 
 
 def test_light_perf_artifact_upload_precedes_failed_verdict():
@@ -5370,9 +5558,8 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         assert not _matches_pr_paths(should_skip), should_skip
 
     job = cfg["jobs"]["validate"]
-    assert job["runs-on"] == "ubuntu-slim"
+    _assert_cluster_runner_container(job)
     assert job["timeout-minutes"] <= 15
-    assert "container" not in job
     assert not any(
         step.get("uses", "").startswith("actions/setup-python@")
         for step in job["steps"]
@@ -6139,8 +6326,8 @@ def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
 
 def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_invariants():
     ppu_ci = workflow("ppu-build-and-test.yaml")
-    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-slim"
-    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-slim"
+    _assert_cluster_runner_container(ppu_ci["jobs"]["runtime-image"])
+    _assert_cluster_runner_container(ppu_ci["jobs"]["gate"])
     ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
     assert "8-ppu-m890p" not in ppu_ci_text
 
