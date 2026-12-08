@@ -1,0 +1,163 @@
+--- a/csrc/api/api.cpp
++++ b/csrc/api/api.cpp
+@@ -50,2 +50,3 @@
+     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
++    m.def("fused_norm_rope_attn_rope_cast_fwd_out", &fused_norm_rope_attn_rope_cast_fwd_out);
+     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
+@@ -76,2 +77,10 @@
+     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
++    m.def("fused_norm_rope_attn_rope_cast_fwd_out(Tensor q, Tensor kv, Tensor indices, "
++          "float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, "
++          "bool enable_q_norm, float rms_norm_eps, Tensor token_positions, "
++          "bool is_rope_neox_style, int rope_dim, Tensor cos_sin_cache, int n_wv_group, "
++          "int num_per_channels, bool use_tma_aligned_col_major_sf, bool round_sf, "
++          "bool use_packed_ue8m0, Tensor(a!) out_data, Tensor(a!) out_scale) -> Tensor(a)[]");
++    m.impl("fused_norm_rope_attn_rope_cast_fwd_out", torch::kCUDA,
++           make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_out));
+     m.def("fused_norm_rope_attn_rope_cast_decode", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+@@ -1,2 +1,3 @@
+ #include "common.h"
++#include <ATen/MemoryOverlap.h>
+ #include "fused_norm_rope_attn_rope_cast_fwd.h"
+@@ -313,3 +314,3 @@
+
+-std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
++static std::vector<at::Tensor> fused_prefill_impl(
+     const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+@@ -320,3 +321,5 @@
+     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
+-    bool round_sf, bool use_packed_ue8m0) {
++    bool round_sf, bool use_packed_ue8m0,
++    const std::optional<at::Tensor>& out_data,
++    const std::optional<at::Tensor>& out_scale) {
+     KU_CHECK_DEVICE(q);
+@@ -345,5 +348,41 @@
+
+-    auto out_fp8 = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512},
+-                                q.options().dtype(torch::kFloat8_e4m3fn));
+-    auto out_sf = allocate_output_scale_factor(p, q);
++    TORCH_CHECK(out_data.has_value() == out_scale.has_value(),
++                "out_data and out_scale must be provided together");
++    auto out_fp8 = out_data.has_value() ? *out_data :
++        torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512},
++                     q.options().dtype(torch::kFloat8_e4m3fn));
++    auto out_sf = out_scale.has_value() ? *out_scale : allocate_output_scale_factor(p, q);
++    if (out_data.has_value()) {
++        TORCH_CHECK(out_fp8.device() == q.device() && out_sf.device() == q.device(),
++                    "prefill outputs must be on the Q device");
++        KU_CHECK_NDIM(out_fp8, 3);
++        KU_CHECK_NDIM(out_sf, 3);
++        KU_CHECK_DTYPE(out_fp8, torch::kFloat8_e4m3fn);
++        KU_CHECK_SHAPE(out_fp8, p.s_q, p.n_wv_group, p.wv_group_size * 512);
++        TORCH_CHECK(out_fp8.is_contiguous(), "out_data must be contiguous");
++        if (p.per_token_scale) {
++            KU_CHECK_DTYPE(out_sf, torch::kFloat32);
++            KU_CHECK_SHAPE(out_sf, p.s_q, p.n_wv_group, 1);
++            TORCH_CHECK(out_sf.is_contiguous(), "per-token out_scale must be contiguous");
++        } else {
++            KU_CHECK_DTYPE(out_sf, torch::kInt32);
++            KU_CHECK_SHAPE(out_sf, p.s_q, p.n_wv_group, 32);
++            // Accept token slices of a larger MN-major allocation. Its padded
++            // row stride need not match this chunk's independently aligned size.
++            TORCH_CHECK(out_sf.stride(0) == 1 && out_sf.stride(2) >= p.s_q &&
++                        out_sf.stride(1) == 32 * out_sf.stride(2),
++                        "packed out_scale must have non-overlapping MN-major strides");
++        }
++        at::assert_no_overlap(out_fp8, out_sf);
++        const auto check_output_overlap = [&](const at::Tensor& input) {
++            at::assert_no_overlap(out_fp8, input);
++            at::assert_no_overlap(out_sf, input);
++            return true;
++        };
++        for (const auto& input : {q, kv, indices, token_positions, cos_sin_cache}) {
++            check_output_overlap(input);
++        }
++        _check_optional_tensor(attn_sink, check_output_overlap);
++        _check_optional_tensor(topk_length, check_output_overlap);
++    }
+     auto max_logits = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
+@@ -534 +573,30 @@
+ }
++
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
++    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
++    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
++    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
++    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
++    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
++    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
++    bool round_sf, bool use_packed_ue8m0) {
++    return fused_prefill_impl(q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
++        enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim,
++        cos_sin_cache, n_wv_group, num_per_channels, use_tma_aligned_col_major_sf,
++        round_sf, use_packed_ue8m0, std::nullopt, std::nullopt);
++}
++
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd_out(
++    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
++    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
++    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
++    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
++    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
++    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
++    bool round_sf, bool use_packed_ue8m0,
++    const at::Tensor& out_data, const at::Tensor& out_scale) {
++    return fused_prefill_impl(q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
++        enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim,
++        cos_sin_cache, n_wv_group, num_per_channels, use_tma_aligned_col_major_sf,
++        round_sf, use_packed_ue8m0, out_data, out_scale);
++}
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h
+@@ -5,2 +5,12 @@
+ #include <vector>
++
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd_out(
++    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
++    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
++    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
++    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
++    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
++    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
++    bool round_sf, bool use_packed_ue8m0,
++    const at::Tensor& out_data, const at::Tensor& out_scale);
+
+--- a/flash_mla/fused_norm_rope_attn_rope_cast.py
++++ b/flash_mla/fused_norm_rope_attn_rope_cast.py
+@@ -4,2 +4,5 @@
+ import flash_mla_cuda as _backend
++
++# Advertise only when the loaded native extension can write caller-owned outputs.
++PREFILL_OUTPUT_ABI = int(hasattr(_backend, "fused_norm_rope_attn_rope_cast_fwd_out"))
+
+@@ -28,2 +31,5 @@
+     topk_length: Optional[torch.Tensor] = None,
++    *,
++    out_data: Optional[torch.Tensor] = None,
++    out_scale: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+@@ -64,2 +70,8 @@
+
++    Outputs (optional):
++        out_data: caller-owned contiguous FP8 [s_q, n_wv_group, 4096].
++        out_scale: matching FP32 per-token or MN-major packed int32 scales.
++            Both buffers are required together. Token slices of a larger output
++            are supported; the kernel writes them directly and returns aliases.
++
+     Returns:
+@@ -71,3 +83,5 @@
+     """
+-    results = _backend.fused_norm_rope_attn_rope_cast_fwd(
++    if (out_data is None) != (out_scale is None):
++        raise ValueError("out_data and out_scale must be provided together")
++    args = (
+         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
+@@ -78,2 +92,6 @@
+     )
++    if out_data is None:
++        results = _backend.fused_norm_rope_attn_rope_cast_fwd(*args)
++    else:
++        results = _backend.fused_norm_rope_attn_rope_cast_fwd_out(*args, out_data, out_scale)
+     out_fp8, out_sf, max_logits, lse = results
