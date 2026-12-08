@@ -83,3 +83,26 @@ def test_row_quant_fullgraph_dispatch():
     expected, scales = quantize(x)
     assert torch.equal(q.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(s, scales)
+
+
+def test_large_wo_b_fp8_rounding():
+    import torch
+    from vllm import _custom_ops as ops
+    from vllm.platforms import current_platform
+
+    from vllm_sail._custom_ops import row_quant_fp8
+
+    current_platform.import_kernels()
+    torch.manual_seed(1208)
+    x = torch.randn((1025, 8192), device="cuda").bfloat16()
+    x[0, ::4] = -0.0
+    x[1, 0] = torch.nan
+    x[2, 0] = torch.inf
+    x[3].fill_(1e-8)
+    for upper in (None, torch.tensor(1.357, device="cuda")):
+        q, s = row_quant_fp8(x, upper)
+        ref, scales = ops.scaled_fp8_quant(
+            x, scale_ub=upper, use_per_token_if_dynamic=True
+        )
+        assert torch.equal(q.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(s.view(torch.int32), scales.view(torch.int32))
