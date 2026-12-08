@@ -76,10 +76,18 @@ not establish that module imports, patch installation or device inference work.
 
 ### CI jobs
 
-The [CPU matrix](../../.github/workflows/ut.yaml) runs for PRs through an
-authorized `/ci run`, as well as pushes to `main` or `master` and manual dispatch.
-Opening or updating a PR does not start it. CPU UT runs independently of the
-PPU build, and both tiers contribute to the tested head's `PPU CI` status:
+The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
+`pull_request` for PRs targeting `main` or `master` and on `push` to either
+branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
+on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
+not wait for `/ci run`.
+
+An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
+hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
+targeting `main` or `master`, `/ci run` skips the duplicate `CPU UT` job; PRs
+targeting other branches (such as release branches) still run `CPU UT` inside
+`/ci run`. It skips the PPU stages when changes do not affect PPU runtime,
+builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |

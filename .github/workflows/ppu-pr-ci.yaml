@@ -37,6 +37,7 @@ jobs:
       statuses: write
     outputs:
       pr_head_ref: ${{ steps.validate.outputs.pr_head_ref }}
+      run_cpu: ${{ steps.validate.outputs.run_cpu }}
       skip_ppu: ${{ steps.validate.outputs.skip_ppu }}
       existing_build_run_id: ${{ steps.validate.outputs.existing_build_run_id }}
       wheel_source_sha: ${{ steps.validate.outputs.wheel_source_sha }}
@@ -58,7 +59,7 @@ jobs:
 
   cpu:
     needs: validate
-    if: needs.validate.outputs.upstream_reuse_only != 'true'
+    if: needs.validate.outputs.run_cpu == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ut.yaml

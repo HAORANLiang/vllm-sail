@@ -113,17 +113,26 @@ code runs with read-only permissions, no inherited secrets, disabled cache
 access and an explicitly verified checkout SHA. Authorization and reporting
 run separately on GitHub-hosted runners using default-branch code.
 
-The Python 3.10–3.13 CPU matrix and PPU pin-UT lane run through the same
-authorized `/ci run`; opening or updating a PR does not start them. CPU UT
-selects every test that needs no torch, vLLM, upstream checkout or device.
-Source-marked, runtime-dependent and device-marked UT run only in pin-UT with
-the exact upstream source prepared. The two selections do not overlap and
-jointly cover the UT directory. CPU tests still run when non-impacting changes
-skip the PPU stages, and also support main/master pushes and manual dispatch.
+The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
+targeting `main` or `master` and pushes to either branch. It also supports
+manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref across
+Python 3.10–3.13 and gates the PR with a single `CPU UT` check, independently
+of `/ci run`.
+
+An authorized [`/ci run`](.github/workflows/ppu-pr-ci.yaml) runs the PPU
+hardware lanes and reports `PPU CI`. For PRs targeting `main` or `master`,
+`/ci run` skips the duplicate `CPU UT` job; PRs targeting other branches (such as
+release branches) still run `CPU UT` inside `/ci run`. `/ci run` skips the PPU
+stages when the changes do not affect PPU runtime, builds or recipes. `CPU UT`
+selects tests that need no torch, vLLM, upstream checkout or device. `PPU pin UT`
+selects the remaining source, runtime and device tests with the exact upstream
+checkout prepared. The selections do not overlap and together cover the UT
+directory.
 
 For PRs targeting the default branch, a complete diff limited to
 `tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under
-`tests/upstream_reuse/config_fixtures/` runs only the upstream reuse test lane.
+`tests/upstream_reuse/config_fixtures/` selects only the upstream reuse test lane
+in `PPU CI`.
 That lane checks the harness and runs strict upstream reuse on M890 with
 verified wheels. The PR head must use the same reuse launcher as the
 default-branch executor. A different or unverifiable launcher keeps the regular

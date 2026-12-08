@@ -38,6 +38,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         ".github/release.yml",
         ".github/workflows/notify-ci-authorized.yml",
         ".github/workflows/recipe-validate.yaml",
+        ".github/workflows/ut.yaml",
         ".gitignore",
         ".pre-commit-config.yaml",
         "AGENTS.md",

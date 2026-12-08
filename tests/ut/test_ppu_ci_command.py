@@ -814,7 +814,7 @@ def executor_setup(inputs=None, needs=None):
                 needs
                 or {
                     "validate": {"result": "success"},
-                    "cpu": {"result": "success"},
+                    "cpu": {"result": "skipped"},
                     "ppu": {"result": "success"},
                 }
             ),
@@ -897,28 +897,31 @@ def test_validate_fails_for_changed_head_closed_or_revoked_authorization(change)
 
 
 @pytest.mark.parametrize(
-    "validate,cpu,ppu,state,description",
+    "validate,run_cpu,cpu,ppu,state,description",
     [
-        ("success", "success", "success", "success", "Passed"),
-        ("failure", "skipped", "skipped", "failure", "validate"),
-        ("success", "success", "failure", "failure", "ppu"),
-        ("success", "success", "skipped", "failure", "ppu"),
-        ("cancelled", "skipped", "skipped", "error", "Cancelled"),
-        ("failure", "skipped", "cancelled", "error", "Cancelled"),
-        ("skipped", "success", "success", "failure", "validate"),
-        ("success", "failure", "success", "failure", "cpu"),
-        ("success", "skipped", "success", "failure", "cpu"),
-        ("success", None, "success", "failure", "cpu"),
-        ("success", "cancelled", "success", "error", "Cancelled"),
-        ("success", "failure", "cancelled", "error", "Cancelled"),
+        ("success", "false", "skipped", "success", "success", "Passed"),
+        ("success", "true", "success", "success", "success", "Passed"),
+        ("failure", "false", "skipped", "skipped", "failure", "validate failed"),
+        ("skipped", "false", "skipped", "success", "failure", "validate failed"),
+        ("success", "false", "skipped", "failure", "failure", "ppu failed"),
+        ("success", "false", "skipped", "skipped", "failure", "ppu failed"),
+        ("success", "false", "skipped", None, "failure", "ppu failed"),
+        ("success", "false", "success", "success", "failure", "cpu failed"),
+        ("success", "false", "failure", "success", "failure", "cpu failed"),
+        ("success", "true", "failure", "success", "failure", "cpu failed"),
+        ("success", "true", "skipped", "success", "failure", "cpu failed"),
+        ("success", "true", None, "success", "failure", "cpu failed"),
+        ("cancelled", "false", "skipped", "skipped", "error", "Cancelled"),
+        ("failure", "false", "skipped", "cancelled", "error", "Cancelled"),
+        ("success", "true", "cancelled", "success", "error", "Cancelled"),
     ],
 )
 def test_report_mapping_and_finishes_old_sha_without_reauthorization(
-    validate, cpu, ppu, state, description
+    validate, run_cpu, cpu, ppu, state, description
 ):
     control, gh, _ = executor_setup(
         needs={
-            "validate": {"result": validate},
+            "validate": {"result": validate, "outputs": {"run_cpu": run_cpu}},
             "cpu": {"result": cpu},
             "ppu": {"result": ppu},
         }
@@ -927,7 +930,7 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     status = gh.writes(f"/statuses/{SHA}")[0][2]
     assert status["state"] == state
     assert status["context"] == "PPU CI"
-    assert description in status["description"] and "attempt 2" in status["description"]
+    assert status["description"] == f"{description} (attempt 2)"
     assert status["target_url"].endswith("/900/attempts/2")
     assert MARKER in reply(gh)
     assert status["description"] in reply(gh) and status["target_url"] in reply(gh)
@@ -950,7 +953,7 @@ def test_report_upstream_reuse_only_requires_ppu_success(cpu, ppu, state, descri
         needs={
             "validate": {
                 "result": "success",
-                "outputs": {"upstream_reuse_only": "true"},
+                "outputs": {"upstream_reuse_only": "true", "run_cpu": "false"},
             },
             "cpu": {"result": cpu},
             "ppu": {"result": ppu},
@@ -1042,20 +1045,42 @@ def test_rejected_or_failed_run_never_cancels_existing_prior_sha_run(failure_mod
 
 
 @pytest.mark.parametrize(
-    "cpu,state,description",
+    "run_cpu,cpu,ppu,state,description",
     [
-        ("success", "success", "Passed (PPU skipped: no PPU-impacting changes)"),
-        ("failure", "failure", "cpu failed"),
-        ("skipped", "failure", "cpu failed"),
-        ("cancelled", "error", "Cancelled"),
+        (
+            "false",
+            "skipped",
+            "success",
+            "success",
+            "Passed (PPU skipped: no PPU-impacting changes)",
+        ),
+        ("false", "failure", "success", "failure", "cpu failed"),
+        ("false", "skipped", "failure", "failure", "ppu failed"),
+        ("false", "skipped", "skipped", "failure", "ppu failed"),
+        ("false", "skipped", "cancelled", "error", "Cancelled"),
+        (
+            "true",
+            "success",
+            "success",
+            "success",
+            "Passed (PPU skipped: no PPU-impacting changes)",
+        ),
+        ("true", "failure", "success", "failure", "cpu failed"),
+        ("true", "skipped", "success", "failure", "cpu failed"),
+        ("true", "cancelled", "success", "error", "Cancelled"),
     ],
 )
-def test_report_docs_only_execution_still_requires_cpu_checks(cpu, state, description):
+def test_report_docs_only_execution_enforces_expected_cpu_and_ppu_results(
+    run_cpu, cpu, ppu, state, description
+):
     control, gh, _ = executor_setup(
         needs={
-            "validate": {"result": "success", "outputs": {"skip_ppu": "true"}},
+            "validate": {
+                "result": "success",
+                "outputs": {"skip_ppu": "true", "run_cpu": run_cpu},
+            },
             "cpu": {"result": cpu},
-            "ppu": {"result": "success"},
+            "ppu": {"result": ppu},
         }
     )
     control.report()
@@ -1063,6 +1088,27 @@ def test_report_docs_only_execution_still_requires_cpu_checks(cpu, state, descri
     assert status["state"] == state
     assert status["description"] == f"{description} (attempt 2)"
     assert status["description"] in reply(gh)
+
+
+@pytest.mark.parametrize(
+    "base_ref,expected_run_cpu",
+    [("main", "false"), ("master", "false"), ("releases/v0.34.0", "true")],
+)
+def test_validate_sets_run_cpu_only_for_non_default_base_branches(
+    base_ref, expected_run_cpu, github_output
+):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "base": {**PR["base"], "ref": base_ref}})
+    gh.page(
+        "/pulls/7/files",
+        [{"filename": "tests/ut/test_ppu_ci_command.py", "status": "modified"}],
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "true"
+    assert outputs["run_cpu"] == expected_run_cpu
 
 
 @pytest.mark.parametrize("owner,patch", [(BOT, True), (USER, False)])
@@ -1441,7 +1487,7 @@ def test_native_retry_can_reuse_successful_validate_and_report_new_attempt():
         NEEDS=json.dumps(
             {
                 "validate": {"result": "success"},
-                "cpu": {"result": "success"},
+                "cpu": {"result": "skipped"},
                 "ppu": {"result": "success"},
             }
         ),
@@ -1531,6 +1577,7 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         ],
         [{"filename": ".github/ISSUE_TEMPLATE/bug_report.yml", "status": "modified"}],
         [{"filename": ".github/CODEOWNERS", "status": "modified"}],
+        [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
         [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
         [{"filename": "tests/ppu/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
@@ -1560,6 +1607,7 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
     )
     assert outputs == {
         "pr_head_ref": "feature/ci",
+        "run_cpu": "true",
         "skip_ppu": "true",
         "existing_build_run_id": "",
         "wheel_source_sha": "",
@@ -1581,7 +1629,6 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
             {"filename": "docs/guide.md", "status": "modified"},
             {"filename": "vllm_sail/platform.py", "status": "modified"},
         ],
-        [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
         [{"filename": ".github/workflows/release.yaml", "status": "modified"}],
         [
             {"filename": "tools/render_env_docs.py", "status": "modified"},
@@ -1994,6 +2041,7 @@ def validate_pair(control, gh, github_output):
         k: raw[k]
         for k in (
             "pr_head_ref",
+            "run_cpu",
             "skip_ppu",
             "existing_build_run_id",
             "wheel_source_sha",
@@ -2033,6 +2081,7 @@ def test_executor_rejects_forged_extra_inputs_before_apis(extra, mode, github_ou
 def reuse_result(mode, run_id="555", source=OLD):
     return {
         "pr_head_ref": "feature/ci",
+        "run_cpu": "true",
         "skip_ppu": "false",
         "existing_build_run_id": run_id if mode == "full" else "",
         "wheel_source_sha": source if mode != "none" else "",
@@ -3370,7 +3419,7 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         pytest.param(http_error(503), id="tree-unavailable"),
     ],
 )
-def test_validate_keeps_cpu_ut_when_reuse_launcher_cannot_be_verified(
+def test_validate_keeps_regular_ppu_lanes_when_reuse_launcher_cannot_be_verified(
     candidate_tree, github_output
 ):
     control, gh, _ = executor_setup()

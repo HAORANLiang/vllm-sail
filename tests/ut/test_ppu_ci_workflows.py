@@ -6,11 +6,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 import types
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -306,6 +309,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     jobs = workflow("ppu-pr-ci.yaml")["jobs"]
     cpu = jobs["cpu"]
     assert cpu["needs"] == "validate"
+    assert cpu["if"] == "needs.validate.outputs.run_cpu == 'true'"
     assert cpu["uses"] == "./.github/workflows/ut.yaml"
     assert cpu["permissions"] == {"contents": "read"}
     assert cpu["with"] == {
@@ -313,7 +317,6 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "pr_number": "${{ inputs.pr_number }}",
         "pr_head_ref": "${{ needs.validate.outputs.pr_head_ref }}",
     }
-    assert cpu["if"] == "needs.validate.outputs.upstream_reuse_only != 'true'"
     assert "secrets" not in cpu
     ppu = jobs["ppu"]
     assert ppu["needs"] == "validate"
@@ -344,6 +347,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         key: "${{ steps." + step["id"] + ".outputs." + key + " }}"
         for key in (
             "pr_head_ref",
+            "run_cpu",
             "skip_ppu",
             "existing_build_run_id",
             "wheel_source_sha",
@@ -1017,7 +1021,12 @@ def test_workflow_filenames_distinguish_reusable_calls_from_entrypoints():
         if path.name == "ppu-build-and-test.yaml":
             assert set(triggers) == {"workflow_call", "pull_request"}
         elif path.name == "ut.yaml":
-            assert set(triggers) == {"workflow_call", "push", "workflow_dispatch"}
+            assert set(triggers) == {
+                "pull_request",
+                "push",
+                "workflow_call",
+                "workflow_dispatch",
+            }
         elif path.name.startswith("_"):
             assert set(triggers) == {"workflow_call"}, path.name
         else:
@@ -1361,25 +1370,51 @@ def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
     )
 
 
-def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
+def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     config = workflow("ut.yaml")
     assert config["name"] == "CPU unit tests"
-    assert set(config[True]) == {"workflow_call", "push", "workflow_dispatch"}
-    assert config[True]["push"]["branches"] == ["main", "master"]
-    assert set(config[True]["workflow_call"]["inputs"]) == {
-        "pr_head_sha",
-        "pr_number",
-        "pr_head_ref",
+    assert config[True] == {
+        "pull_request": {"branches": ["main", "master"]},
+        "push": {"branches": ["main", "master"]},
+        "workflow_call": {
+            "inputs": {
+                "pr_head_sha": {
+                    "description": "Exact PR head SHA under test",
+                    "type": "string",
+                    "default": "",
+                },
+                "pr_number": {
+                    "description": "PR number for coverage attribution",
+                    "type": "string",
+                    "default": "",
+                },
+                "pr_head_ref": {
+                    "description": "PR head branch for coverage attribution",
+                    "type": "string",
+                    "default": "",
+                },
+            }
+        },
+        "workflow_dispatch": None,
     }
     assert config["permissions"] == {"contents": "read"}
     assert config["concurrency"] == {
-        "group": "ut-${{ inputs.pr_head_sha && github.run_id || github.ref }}",
-        "cancel-in-progress": True,
+        "group": (
+            "ut-${{ inputs.pr_head_sha && format('call-{0}', github.run_id) || "
+            "(github.event.pull_request.number && "
+            "format('pr-{0}', github.event.pull_request.number) || github.ref) }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
-    assert set(config["jobs"]) == {"cpu-unit-tests"}
+    assert set(config["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = config["jobs"]["cpu-unit-tests"]
-    assert cpu["runs-on"] == "ubuntu-latest"
+    assert cpu["name"] == "CPU UT (Python ${{ matrix.python-version }})"
+    assert cpu["runs-on"] == "sail-cluster"
+    assert cpu["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert cpu["defaults"] == {"run": {"shell": "bash"}}
+    assert cpu["env"]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
     assert cpu["timeout-minutes"] == 45
+    assert cpu["strategy"]["fail-fast"] is False
     assert cpu["strategy"]["matrix"]["python-version"] == [
         "3.10",
         "3.11",
@@ -1387,17 +1422,62 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
         "3.13",
     ]
     assert "secrets" not in cpu
-    expected_ref = "${{ inputs.pr_head_sha || github.sha }}"
-    assert checkouts(cpu)[0]["with"] == {
-        "ref": expected_ref,
-        "persist-credentials": False,
+    assert checkouts(cpu) == [
+        {
+            "uses": "actions/checkout@v4",
+            "with": {
+                "ref": "${{ inputs.pr_head_sha }}",
+                "persist-credentials": False,
+            },
+        }
+    ]
+    setup = next(s for s in cpu["steps"] if s.get("uses") == "actions/setup-python@v5")
+    assert setup["with"] == {"python-version": "${{ matrix.python-version }}"}
+    prepare = cpu["steps"][cpu["steps"].index(setup) + 1]
+    assert prepare["name"] == "Ensure C++ and CMake host toolchain"
+    apt_guard = (
+        "if ! command -v c++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1"
+        " || ! command -v cmake >/dev/null 2>&1; then"
+    )
+    before, guarded = prepare["run"].split(apt_guard)
+    assert before.index("/etc/ld.so.conf.d/setup-python.conf") < before.index(
+        "/usr/sbin/ldconfig"
+    )
+    missing_tools, after = guarded.split("\nfi\n", 1)
+    install = "/usr/bin/apt-get install -y --no-install-recommends g++ make cmake"
+    assert missing_tools.count(install) == 2
+    assert "apt-get" not in before + after
+
+    assert ">= (3, 26)" in after
+    assert 'if [ "$need_cmake" -eq 1 ]; then' in after
+    assert 'tool_dir="$(mktemp -d ' in after
+    assert 'python -m venv "$tool_dir/venv"' in after
+    assert 'ln -s "$tool_dir/venv/bin/cmake" "$tool_dir/bin/cmake"' in after
+    path_exports = [
+        line.strip() for line in prepare["run"].splitlines() if "GITHUB_PATH" in line
+    ]
+    assert path_exports == [r'''printf '%s\n' "$tool_dir/bin" >> "$GITHUB_PATH"''']
+    tool_installs = {
+        line.strip().removesuffix(" || \\")
+        for line in prepare["run"].splitlines()
+        if "pip install" in line
     }
-    for step in cpu["steps"]:
-        assert "cache" not in step.get("with", {})
-        if "pip install" in step.get("run", ""):
-            assert step["run"] == (
-                "python -m pip install --no-cache-dir -r requirements/dev.txt"
-            )
+    assert tool_installs == {
+        '"$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26"'
+    }
+    assert [
+        s["run"]
+        for s in cpu["steps"]
+        if s != prepare and "pip install" in s.get("run", "")
+    ] == ["python -m pip install --no-cache-dir -r requirements/dev.txt"]
+    require = next(
+        s for s in cpu["steps"] if s.get("name") == "Require CPU test toolchain"
+    )
+    assert 'for tool in ("cmake", "c++", "make"):' in require["run"]
+    assert '[sys.executable, "-c",' in require["run"]
+    assert 'env={"PATH": os.defpath}' in require["run"]
+    for package in ("torch", "vllm"):
+        assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
     pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
     assert len(pytest_steps) == 2
     cov_step = next(
@@ -1410,18 +1490,151 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
         for step in pytest_steps
         if step.get("if") == "matrix.python-version != '3.11'"
     )
-    assert "--cov=vllm_sail" in cov_step["run"]
-    assert "--cov-branch" in cov_step["run"]
-    assert "--cov" not in plain_step["run"]
+    command = (
+        'python - -m pytest tests/ut -q -rs -m "not upstream_source and '
+        'not requires_runtime and not ppu and not cap80 and not cap89"'
+    )
+    plain_header, wrapper = plain_step["run"].split("\n", 1)
+    cov_header, cov_wrapper = cov_step["run"].split("\n", 1)
+    assert plain_header == f"{command} <<'PY'"
+    assert cov_header == (
+        f"{command} --cov=vllm_sail --cov-branch --cov-report=term-missing"
+        " --cov-report=xml <<'PY'"
+    )
+    assert cov_wrapper == wrapper
+    assert wrapper.endswith("\nPY\n")
+    wrapper_body = wrapper.removesuffix("PY\n")
+    assert "libc.prctl(36, 1, 0, 0, 0)" in wrapper_body
+    assert "os.waitpid(-1, 0)" in wrapper_body
+    assert "WNOHANG" not in wrapper_body
+    assert "proc.poll()" not in wrapper_body
+    assert "signal.SIG_DFL" in wrapper_body
+    assert "128 + sig" in wrapper_body
+    for exit_code in (0, 7):
+        result = subprocess.run(
+            [sys.executable, "-", "-c", f"import sys; sys.exit({exit_code})"],
+            input=wrapper_body,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == exit_code
+
+    sleeper = (
+        "import pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+        "pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+    )
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        ready = tmp_path / f"ready-{sig.name}"
+        with subprocess.Popen(
+            [sys.executable, "-", "-c", sleeper, ready],
+            stdin=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as launcher:
+            try:
+                launcher.stdin.write(wrapper_body)
+                launcher.stdin.close()
+                deadline = time.monotonic() + 5
+                while not ready.exists():
+                    assert launcher.poll() is None, "launcher exited before readiness"
+                    assert time.monotonic() < deadline, "child did not become ready"
+                    time.sleep(0.01)
+                launcher.send_signal(sig)
+                assert launcher.wait(timeout=5) == -sig
+                # A launcher killed without forwarding would leave its child alive.
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(launcher.pid, 0)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(launcher.pid, signal.SIGKILL)
+                raise
+
+    wrapper_path = tmp_path / "wrapper.py"
+    wrapper_path.write_text(wrapper_body)
+    bash_result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+            "$1" - -c "$2" bash-ready < wrapper.py &
+            launcher=$!
+            while [[ ! -f bash-ready ]]; do
+                kill -0 "$launcher" || exit 1
+                sleep 0.01
+            done
+            kill -TERM "$launcher"
+            wait "$launcher"
+            """,
+            "bash",
+            sys.executable,
+            sleeper,
+        ],
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert bash_result.returncode == 143
+
+    # Give the wrapper a second child that outlives its immediate command.
+    driver = tmp_path / "reap_driver.py"
+    driver.write_text(
+        textwrap.dedent("""\
+            import pathlib
+            import subprocess
+            import sys
+
+            python, pid_file, done_file, wrapper_path = sys.argv[1:]
+            worker = subprocess.Popen([
+                python, "-c", "import pathlib, sys, time; time.sleep(0.35); "
+                "pathlib.Path(sys.argv[1]).write_text('done')", done_file,
+            ])
+            pathlib.Path(pid_file).write_text(str(worker.pid))
+            sys.argv = ["-", "-c", "import sys; sys.exit(0)"]
+            exec(compile(pathlib.Path(wrapper_path).read_text(), wrapper_path, "exec"),
+                 {"__name__": "__main__"})
+            """)
+    )
+    pid_file = tmp_path / "worker.pid"
+    done_file = tmp_path / "worker.done"
+    subprocess.run(
+        [sys.executable, driver, sys.executable, pid_file, done_file, wrapper_path],
+        timeout=5,
+        check=True,
+    )
+    assert done_file.read_text() == "done"
+    worker_pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker_pid, 0)
+
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
     assert coverage.get("if") == "matrix.python-version == '3.11'"
-    assert coverage["with"]["override_commit"] == expected_ref
-    assert coverage["with"]["override_pr"] == "${{ inputs.pr_number }}"
-    assert coverage["with"]["override_branch"] == (
-        "${{ inputs.pr_head_ref || github.ref_name }}"
-    )
+    assert coverage["with"] == {
+        "files": "coverage.xml",
+        "override_commit": "${{ inputs.pr_head_sha }}",
+        "override_branch": "${{ inputs.pr_head_ref }}",
+        "override_pr": "${{ inputs.pr_number }}",
+        "flags": "python-${{ matrix.python-version }}",
+        "fail_ci_if_error": False,
+    }
+
+    gate = config["jobs"]["cpu-ut-gate"]
+    assert gate["name"] == "CPU UT"
+    assert gate["needs"] == ["cpu-unit-tests"]
+    assert gate["if"] == "always()"
+    assert gate["runs-on"] == "sail-cluster"
+    assert gate["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert gate["defaults"] == {"run": {"shell": "bash"}}
+    assert gate["timeout-minutes"] == 5
+    step = gate["steps"][0]
+    assert step["env"]["CPU_RESULT"] == "${{ needs.cpu-unit-tests.result }}"
+    for result in ("success", "failure", "cancelled", "skipped", ""):
+        process = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", step["run"]],
+            env={**os.environ, "CPU_RESULT": result},
+        )
+        assert (process.returncode == 0) == (result == "success"), result
 
 
 def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attempt():
