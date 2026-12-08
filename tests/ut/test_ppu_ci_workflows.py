@@ -21,6 +21,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+CPU_UT_IMAGE_ACTION = "./.github/actions/build-cpu-ut-image"
 DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
 EXPECTED_SHA = "${{ inputs.pr_head_sha || github.sha }}"
 DEFAULT_REF_GUARD = (
@@ -144,7 +145,11 @@ def _assert_job_runner_policy(job: dict, job_id: str, *, allow_hosted: bool) -> 
 @pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
 def test_workflow_runner_policy(path):
     for job_id, job in workflow(path.name)["jobs"].items():
-        _assert_job_runner_policy(job, job_id, allow_hosted=(path.name == "ut.yaml"))
+        _assert_job_runner_policy(
+            job,
+            job_id,
+            allow_hosted=(path.name in {"ut.yaml", "build-cpu-ut-image.yaml"}),
+        )
 
 
 def test_workflow_runner_policy_rejects_matrix_runner_bypasses():
@@ -1368,6 +1373,188 @@ def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
         upload["with"]["name"]
         == "ppu-pin-main-verified-${{ github.run_id }}-${{ github.run_attempt }}"
     )
+
+
+def test_cpu_ut_base_image_dockerfile_and_builder_workflow_contracts():
+    recipe = "docker/cpu-ut.Dockerfile"
+    dockerfile = (ROOT / recipe).read_text()
+    assert dockerfile.splitlines()[0] == "FROM ghcr.io/actions/actions-runner:latest"
+    assert dockerfile.splitlines()[-1] == "USER runner"
+    install = dockerfile.split("apt-get install ", 1)[1].split("&&", 1)[0]
+    assert {"g++", "make", "cmake", "ca-certificates"} <= set(install.split())
+    versions = "3.10 3.11 3.12 3.13"
+    for run in dockerfile.split("\nRUN "):
+        if "uv venv " in run or "env -i PATH=" in run:
+            assert f"for ver in {versions}; do" in run
+    for required in (
+        f"uv python install {versions}",
+        "> /etc/ld.so.conf.d/cpu-ut-python.conf",
+        "/sbin/ldconfig",
+        "COPY requirements/dev.txt /tmp/requirements-dev.txt",
+        'uv venv --python "$ver" --seed "/opt/cpu-ut/venv/$ver"',
+        'uv pip install --python "/opt/cpu-ut/venv/$ver/bin/python" -r /tmp/requirements-dev.txt pytest-xdist',
+        'env -i PATH=/usr/bin:/bin "/opt/cpu-ut/venv/$ver/bin/python"',
+        'assert importlib.util.find_spec("torch") is None',
+        'assert importlib.util.find_spec("vllm") is None',
+    ):
+        assert required in dockerfile
+
+    config = workflow("build-cpu-ut-image.yaml")
+    assert set(config[True]) == {
+        "pull_request",
+        "push",
+        "schedule",
+        "workflow_dispatch",
+    }
+    for event in ("pull_request", "push"):
+        assert ".github/actions/build-cpu-ut-image/**" in config[True][event]["paths"]
+    assert config["permissions"] == {"contents": "read"}
+    jobs = config["jobs"]
+    assert set(jobs) == {"policy", "build-dry-run", "build-and-push"}
+    policy = jobs["policy"]
+    assert policy["runs-on"] == "ubuntu-latest"
+    assert 0 < policy["timeout-minutes"] <= 5
+    assert policy["permissions"] == {}
+    assert not checkouts(policy)
+    assert policy["outputs"] == {
+        "should_push": "${{ steps.policy.outputs.should_push }}"
+    }
+    (policy_step,) = policy["steps"]
+    assert policy_step["id"] == "policy"
+    assert policy_step["shell"] == "bash"
+    assert policy_step["env"] == {"DISPATCH_PUSH": "${{ inputs.push }}"}
+
+    dry_run, publish = jobs["build-dry-run"], jobs["build-and-push"]
+    for job in (dry_run, publish):
+        assert job["needs"] == "policy"
+        assert job["runs-on"] == "ubuntu-latest"
+        assert job["timeout-minutes"] == 30
+    assert dry_run["if"] == "needs.policy.outputs.should_push != 'true'"
+    assert publish["if"] == "needs.policy.outputs.should_push == 'true'"
+    assert dry_run["permissions"] == {"contents": "read"}
+    assert publish["permissions"] == {"contents": "read", "packages": "write"}
+    checkout = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
+    assert dry_run["steps"] == [
+        checkout,
+        {"uses": CPU_UT_IMAGE_ACTION, "with": {"push": "false"}},
+    ]
+    assert publish["steps"] == [
+        checkout,
+        {
+            "uses": "docker/login-action@v3",
+            "with": {
+                "registry": "ghcr.io",
+                "username": "${{ github.actor }}",
+                "password": "${{ secrets.GITHUB_TOKEN }}",
+            },
+        },
+        {"uses": CPU_UT_IMAGE_ACTION, "with": {"push": "true"}},
+    ]
+
+
+@pytest.mark.parametrize(
+    "event,repo,ref,dispatch_push,expected",
+    [
+        ("push", "vllm-project/vllm-sail", "refs/heads/main", "", "true"),
+        ("schedule", "vllm-project/vllm-sail", "refs/heads/main", "", "true"),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "true",
+            "true",
+        ),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "false",
+            "false",
+        ),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/Main",
+            "true",
+            "false",
+        ),
+        ("push", "VLLM-Project/vllm-sail", "refs/heads/main", "", "false"),
+        ("pull_request", "vllm-project/vllm-sail", "refs/heads/main", "", "false"),
+        ("push", "fork/vllm-sail", "refs/heads/main", "", "false"),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/topic",
+            "true",
+            "false",
+        ),
+    ],
+)
+def test_cpu_ut_base_image_publish_policy(
+    tmp_path, event, repo, ref, dispatch_push, expected
+):
+    jobs = workflow("build-cpu-ut-image.yaml")["jobs"]
+    (step,) = jobs["policy"]["steps"]
+    output = tmp_path / "github-output"
+    subprocess.run(
+        [step["shell"], "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REPOSITORY": repo,
+            "GITHUB_REF": ref,
+            "DISPATCH_PUSH": dispatch_push,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    key, should_push = output.read_text().rstrip("\n").split("=", 1)
+    assert key == "should_push"
+    assert should_push == expected
+    ctx = {"needs.policy.outputs.should_push": should_push}
+    dry_run = expression(jobs["build-dry-run"]["if"], ctx)
+    publish = expression(jobs["build-and-push"]["if"], ctx)
+    assert dry_run ^ publish
+    assert publish is (expected == "true")
+
+
+def test_cpu_ut_base_image_composite_builds_and_summarizes_meta_tags(tmp_path):
+    action = yaml.safe_load((ROOT / CPU_UT_IMAGE_ACTION / "action.yml").read_text())
+    assert action["inputs"]["push"]["default"] == "false"
+    assert action["runs"]["using"] == "composite"
+    meta, buildx, build, summary = action["runs"]["steps"]
+    assert meta["id"] == "meta"
+    assert buildx["uses"] == "docker/setup-buildx-action@v3"
+    assert build["uses"] == "docker/build-push-action@v6"
+    assert build["with"]["file"] == "docker/cpu-ut.Dockerfile"
+    assert build["with"]["push"] == "${{ inputs.push == 'true' }}"
+    assert build["with"]["tags"] == "${{ steps.meta.outputs.tags }}"
+    assert summary["env"]["TAGS"] == build["with"]["tags"]
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    sha = "a" * 40
+    (tmp_path / ".git/HEAD").write_text(sha + "\n")
+    (tmp_path / "requirements").mkdir()
+    requirements = b"pytest\n"
+    (tmp_path / "requirements/dev.txt").write_bytes(requirements)
+    output = tmp_path / "github-output"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", meta["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+        check=True,
+    )
+    dev_hash = hashlib.sha256(requirements).hexdigest()[:12]
+    image = "ghcr.io/vllm-project/vllm-sail/cpu-ut"
+    assert output.read_text().splitlines() == [
+        f"short_sha={sha[:12]}",
+        f"dev_hash={dev_hash}",
+        "tags<<EOF",
+        f"{image}:latest",
+        f"{image}:sha-{sha[:12]}",
+        f"{image}:dev-{dev_hash}",
+        "EOF",
+    ]
 
 
 def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
