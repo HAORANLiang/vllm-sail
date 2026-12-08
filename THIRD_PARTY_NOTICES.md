@@ -24,5 +24,6 @@ with these macros.
 The native kernels in `csrc/plugin/quant/per_token_fp8.hg` adapt the
 small-batch and persistent per-token quantizers and fused SwiGLU quantizer
 from SGLang's Apache-2.0-licensed `per_token_quant_fp8.cuh` and
-`silu_and_mul_post_per_token_quant_fp8.cuh`. The SAIL adaptation uses
-vLLM's scale floor, optional scale bound and activation rounding.
+`silu_and_mul_post_per_token_quant_fp8.cuh`. The unbounded BF16 path follows
+SGLang's E4M3 rounding and scale conventions. Explicit scale bounds retain
+vLLM's bounded quantization semantics.
