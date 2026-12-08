@@ -159,6 +159,98 @@ __global__ void fixed_row_quant(const BF* input, uint8_t* out, float* scales,
   }
 }
 
+#if __HGGC_ARCH__ >= 150
+__device__ void stage_aiu_row(Pack* buf, const BF* src, int width) {
+  for (int col = 0; col < width; col += 1024) {
+    unsigned dst =
+        static_cast<unsigned>(__cvta_generic_to_shared(buf + col / 8));
+    asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
+        "[%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;" ::"r"(
+            dst),
+        "l"(src + col), "r"(64), "r"(16), "r"(1), "l"(int64_t{128}),
+        "l"(int64_t{2048}), "r"(0)
+        : "memory");
+  }
+}
+#endif
+
+// Each M890 warp stages one WO-B row (16 KiB) independently. Keep the
+// BF16 maximum packed until the warp reduction finishes.
+constexpr int wo_b_width = 8192;
+constexpr int wo_b_smem = warps * wo_b_width * sizeof(BF);
+
+__device__ float wo_b_scaled(BF val, float scale, float inv) {
+  float x = __bfloat162float(val);
+  float magnitude = fabsf(x);
+  float p = magnitude * inv;
+  // Correct the reciprocal product with its division residual before E4M3
+  // rounding.
+  float r = fmaf(-scale, p, magnitude);
+  float corrected = fmaf(r, inv, p);
+  // Infinite divisor/overflow makes the residual indeterminate.
+  float v = copysignf(isnan(corrected) ? p : corrected, x);
+  return fminf(v, 448.f);
+}
+
+__device__ Bytes wo_b_convert(const Pack& p, float scale, float inv) {
+  Bytes q;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float a = wo_b_scaled(p.x[i * 2], scale, inv);
+    float b = wo_b_scaled(p.x[i * 2 + 1], scale, inv);
+    q.x[i] =
+        __hg_cvt_float2_to_fp8x2(make_float2(a, b), __HG_SATFINITE, __HG_E4M3);
+  }
+  return q;
+}
+
+__global__ void wo_b_persistent(const BF* __restrict__ x,
+                                uint8_t* __restrict__ q,
+                                float* __restrict__ scales, int rows,
+                                const float* upper, int width) {
+  extern __shared__ __align__(16) char buffer[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  auto* buf = reinterpret_cast<Pack*>(buffer) + warp * (width / 8);
+  for (int64_t row = blockIdx.x * warps + warp; row < rows;
+       row += gridDim.x * warps) {
+    auto* src = x + row * width;
+#if __HGGC_ARCH__ >= 150
+    stage_aiu_row(buf, src, width);
+#else
+    for (int i = lane; i < width / 8; i += 32)
+      __pipeline_memcpy_async(buf + i, src + i * 8, 16);
+#endif
+    __pipeline_commit();
+    __pipeline_wait_prior(0);
+    __syncwarp();
+    auto maximum = __float2bfloat162_rn(0.f);
+    for (int i = lane; i < width / 16; i += 32) {
+      uint4 wide[2];
+      wide[0] = reinterpret_cast<const uint4*>(buf)[2 * i];
+      wide[1] = reinterpret_cast<const uint4*>(buf)[2 * i + 1];
+      const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(wide);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) maximum = __hmax2(maximum, __habs2(pairs[j]));
+    }
+    float scale = row_scale(warp_max(fmaxf(__bfloat162float(maximum.x),
+                                           __bfloat162float(maximum.y))),
+                            upper);
+    if (!lane) scales[row] = scale;
+    float inv = 1.f / scale;
+    for (int i = lane; i < width / 16; i += 32) {
+      auto* dst = q + row * width + i * 16;
+      struct alignas(16) Output {
+        Bytes halves[2];
+      };
+      Output packed = {{wo_b_convert(buf[2 * i], scale, inv),
+                        wo_b_convert(buf[2 * i + 1], scale, inv)}};
+      *reinterpret_cast<Output*>(dst) = packed;
+    }
+    __syncwarp();
+  }
+}
+
 // Warp-local persistent scheduler. Each warp stages a whole row into its
 // own shared memory, then reuses that buffer for subsequent rows.
 __global__ void persistent_quant(const BF* x, uint8_t* q, float* scales,
@@ -171,19 +263,7 @@ __global__ void persistent_quant(const BF* x, uint8_t* q, float* scales,
        row += gridDim.x * active_warps) {
 #if __HGGC_ARCH__ >= 150
     if (k % 1024 == 0 && (reinterpret_cast<uintptr_t>(x) & 127) == 0) {
-      // One warp issues a 64 x 16 BF16 tile copy on the M890 AIU.
-      for (int col = 0; col < k; col += 1024) {
-        unsigned dst =
-            static_cast<unsigned>(__cvta_generic_to_shared(cache + col / 8));
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear."
-            "b16 "
-            "[%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;" ::
-                "r"(dst),
-            "l"(x + row * k + col), "r"(64), "r"(16), "r"(1), "l"(int64_t{128}),
-            "l"(int64_t{2048}), "r"(0)
-            : "memory");
-      }
+      stage_aiu_row(cache, x + row * k, k);
     } else
 #endif
     {
@@ -206,6 +286,34 @@ __global__ void persistent_quant(const BF* x, uint8_t* q, float* scales,
 void check(hggcError_t status) {
   STD_TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
 }
+bool launch_wo_b_if_supported(const BF* x, uint8_t* q, float* scales, int rows,
+                              int width, const float* upper,
+                              hggcStream_t stream) {
+  auto* prop = get_device_prop();
+  if (rows < 16 * prop->multiProcessorCount ||
+      prop->sharedMemPerBlockOptin < wo_b_smem ||
+      (reinterpret_cast<uintptr_t>(x) & 127) ||
+      (reinterpret_cast<uintptr_t>(q) & 15))
+    return false;
+  static thread_local int configured_device = -1;
+  static thread_local int resident_blocks = 0;
+  int device;
+  check(hggcGetDevice(&device));
+  if (device != configured_device) {
+    check(hggcFuncSetAttribute(wo_b_persistent,
+                               hggcFuncAttributeMaxDynamicSharedMemorySize,
+                               wo_b_smem));
+    check(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+        &resident_blocks, wo_b_persistent, threads, wo_b_smem));
+    configured_device = device;
+  }
+  if (!resident_blocks) return false;
+  int grid = std::min((rows - 1) / warps + 1,
+                      prop->multiProcessorCount * resident_blocks);
+  wo_b_persistent<<<grid, threads, wo_b_smem, stream>>>(x, q, scales, rows,
+                                                        upper, width);
+  return true;
+}
 }  // namespace
 
 void launch_sail_row_quant(const void* input, uint8_t* q, float* scales,
@@ -221,8 +329,10 @@ void launch_sail_row_quant(const void* input, uint8_t* q, float* scales,
     fixed_row_quant<2304, true>
         <<<grid, 128, 0, stream>>>(x, q, scales, rows, upper, limit);
   } else if (aligned && !fused && k == 8192) {
-    fixed_row_quant<8192, false>
-        <<<grid, 128, 0, stream>>>(x, q, scales, rows, upper, limit);
+    if (!launch_wo_b_if_supported(x, q, scales, rows, k, upper, stream)) {
+      fixed_row_quant<8192, false>
+          <<<grid, 128, 0, stream>>>(x, q, scales, rows, upper, limit);
+    }
   } else if (aligned && !fused && k == 5120) {
     fixed_row_quant<5120, false>
         <<<grid, 128, 0, stream>>>(x, q, scales, rows, upper, limit);
