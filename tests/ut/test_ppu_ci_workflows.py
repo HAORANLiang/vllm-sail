@@ -67,7 +67,7 @@ def _assert_cluster_runner_container(job):
 )
 def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     job = workflow(name)["jobs"][job_id]
-    if name == "notify-ci-authorized.yml":
+    if name in {"run-ci-command.yml", "notify-ci-authorized.yml"}:
         assert job["runs-on"] == "ubuntu-slim"
         assert "container" not in job
     else:
@@ -261,7 +261,6 @@ def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
         "_ppu-recipe-model-sanity.yaml": ("prepare",),
         "upstream-canary.yaml": ("route", "publish-and-triage"),
         "recipe-validate.yaml": ("validate",),
-        "run-ci-command.yml": ("command",),
     }
     jobs = {name: workflow(name)["jobs"] for name in migrated}
     for name, job_ids in migrated.items():
@@ -303,12 +302,14 @@ def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
         "nightly-wheels.yaml": ("prepare", "downloads"),
         "ppu-accuracy-nightly.yaml": ("dispatch-release",),
         "notify-ci-authorized.yml": ("notify",),
+        "run-ci-command.yml": ("command",),
         "upstream-canary.yaml": ("daily-pin-bump",),
     }
     for name, job_ids in retained.items():
         hosted_jobs = workflow(name)["jobs"]
         for job_id in job_ids:
             assert hosted_jobs[job_id]["runs-on"] == "ubuntu-slim", (name, job_id)
+            assert "container" not in hosted_jobs[job_id], (name, job_id)
 
 
 def test_controller_filters_comments_serializes_all_commands_and_reports_failure():
@@ -325,6 +326,13 @@ def test_controller_filters_comments_serializes_all_commands_and_reports_failure
     }
     fallback = next(step for step in job["steps"] if step.get("if") == "failure()")
     assert fallback["uses"].startswith("actions/github-script@")
+    assert fallback["env"] == {
+        "PR_NUMBER": "${{ github.event.issue.number }}",
+        "COMMENT_ID": "${{ github.event.comment.id }}",
+        "COMMENT_LOGIN": "${{ github.event.comment.user.login }}",
+    }
+    assert "context.payload" not in fallback["with"]["script"]
+    assert "context.issue" not in fallback["with"]["script"]
     assert "ppu-ci-command:" in fallback["with"]["script"]
     assert "context.runId" in fallback["with"]["script"]
 
@@ -433,6 +441,8 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     }
     step = next(step for step in validate["steps"] if "run" in step)
     assert step["run"] == "python3 -m scripts.ci.ppu_ci_command validate"
+    assert step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert step["env"]["DEFAULT_BRANCH"] == DEFAULT_BRANCH
     assert "continue-on-error" not in step
     assert validate["outputs"] == {
         key: "${{ steps." + step["id"] + ".outputs." + key + " }}"
@@ -453,6 +463,8 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert all("always()" in step["if"] for step in report["steps"])
     step = next(step for step in report["steps"] if "run" in step)
     assert step["env"]["NEEDS"] == "${{ toJSON(needs) }}"
+    assert step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert step["env"]["DEFAULT_BRANCH"] == DEFAULT_BRANCH
     assert "continue-on-error" not in step
     assert step["run"] == "python3 -m scripts.ci.ppu_ci_command report"
 
@@ -1104,6 +1116,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         "python3 -m scripts.ci.ppu_wheel_donors",
     ]
     assert select["env"]["CANDIDATE_SHA"] == "${{ inputs.pr_head_sha || github.sha }}"
+    assert select["env"]["DEFAULT_BRANCH"] == DEFAULT_BRANCH
     downloads = [
         step
         for step in build["steps"]
