@@ -67,7 +67,7 @@ def _assert_cluster_runner_container(job):
 )
 def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     job = workflow(name)["jobs"][job_id]
-    if name in {"run-ci-command.yml", "notify-ci-authorized.yml"}:
+    if name == "notify-ci-authorized.yml":
         assert job["runs-on"] == "ubuntu-slim"
         assert "container" not in job
     else:
@@ -261,6 +261,7 @@ def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
         "_ppu-recipe-model-sanity.yaml": ("prepare",),
         "upstream-canary.yaml": ("route", "publish-and-triage"),
         "recipe-validate.yaml": ("validate",),
+        "run-ci-command.yml": ("command",),
     }
     jobs = {name: workflow(name)["jobs"] for name in migrated}
     for name, job_ids in migrated.items():
@@ -302,7 +303,6 @@ def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
         "nightly-wheels.yaml": ("prepare", "downloads"),
         "ppu-accuracy-nightly.yaml": ("dispatch-release",),
         "notify-ci-authorized.yml": ("notify",),
-        "run-ci-command.yml": ("command",),
         "upstream-canary.yaml": ("daily-pin-bump",),
     }
     for name, job_ids in retained.items():

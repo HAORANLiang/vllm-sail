@@ -111,9 +111,9 @@ The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
 access and an explicitly verified checkout SHA. Authorization and reporting use
-default-branch code, separate from PR code. Approval notifications and comment
-command handling use GitHub-hosted runners. Executor validation and reporting
-run in isolated containers on `sail-cluster`.
+default-branch code, separate from PR code. Approval notifications stay on
+GitHub-hosted runners; command handling, validation and reporting run in
+isolated containers on `sail-cluster`.
 
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
 targeting `main` or `master` and pushes to either branch. It also supports
