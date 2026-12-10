@@ -110,8 +110,10 @@ acknowledgement.
 The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
-access and an explicitly verified checkout SHA. Authorization and reporting
-run separately on GitHub-hosted runners using default-branch code.
+access and an explicitly verified checkout SHA. Authorization and reporting use
+default-branch code, separate from PR code. Approval notifications stay on
+GitHub-hosted runners; command handling, validation and reporting run in
+isolated containers on `sail-cluster`.
 
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
 targeting `main` or `master` and pushes to either branch. It also supports
@@ -139,9 +141,8 @@ default-branch executor. A different or unverifiable launcher keeps the regular
 CI selection. A missing or incomplete diff uses the full PR CI path.
 `ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
 
-Manually dispatch PPU ops tests (`ppu-ops-tests.yaml`) in GitHub Actions for
-operator tests. Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or
-model tests on existing builds.
+Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
+existing builds.
 
 The formal command path intentionally loads its executor from the default
 branch, so `/ci run` tests PR source but cannot exercise workflow definitions
