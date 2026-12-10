@@ -3,25 +3,31 @@
 # Container entrypoint executed inside K8s PPU worker pods via cluster-run.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test}
+mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts}
 dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
-if [[ "$mode" == recipe-mounts ]]; then
-    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
-    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
-        # PR source is untrusted. Reproduce the legacy mount scope or stop
-        # before scheduling; never fall back to the complete dataset root.
-        hf_home="${dataset_root}/hf_cache"
-        gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
+    hf_home="${dataset_root}/hf_cache"
+    gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+    valid_checkpoint_path() {
+        [[ "$1" == "$dataset_root/checkpoints/"* && "$1" =~ ^/[a-zA-Z0-9_./-]+$ &&
+            "$1" != */ && "$1" != *//* && "$1/" != *'/../'* && "$1/" != *'/./'* ]]
+    }
+
+    # Only the trusted probe has the full read-only dataset mount. It emits
+    # the extra checkpoint path, if needed, into the private worker log.
+    if [[ "$mode" == recipe-mount-probe ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
         [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
         model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
         rev=''
         if [[ ! -d "$gsm" || ! -d "$hf_home" ]]; then
-            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
             exit 2
         fi
         if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
-            [[ "$rev" =~ ^[0-9a-f]{40}$ ]] && snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
+            [[ "$rev" =~ ^([0-9a-f]{40}|local-ci-[0-9]{8})$ ]] &&
+            snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
             :
         elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
@@ -62,16 +68,39 @@ except (KeyError, OSError, RuntimeError, TypeError, ValueError):
 print(path)
 PY
             ) || [[ "$snapshot" != "$dataset_root/checkpoints/"* ]]; then
-                echo 'Cannot resolve scoped 810E checkpoint mount on the orchestration runner' >&2
+                echo 'Cannot resolve scoped 810E checkpoint in the mount probe' >&2
                 exit 2
             fi
         else
-            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            echo 'Cannot resolve HF cache snapshot in the mount probe' >&2
+            exit 2
+        fi
+        if [[ "$snapshot" == "$hf_home/"* ]]; then
+            snapshot=-
+        else
+            if ! valid_checkpoint_path "$snapshot"; then
+                echo 'Resolved snapshot is not a permitted checkpoint mount' >&2
+                exit 2
+            fi
+        fi
+        printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
+        exit 0
+    fi
+
+    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
+            "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
+        log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
+        prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
+        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
+            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
+            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "$snapshot"; }; then
+            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
             exit 2
         fi
         volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
-        if [[ "$snapshot" != "$hf_home/"* ]]; then
-            [[ "$snapshot" == "$dataset_root/checkpoints/"* && "$snapshot" =~ ^/[a-zA-Z0-9_./-]+$ ]] || exit 2
+        if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
     fi
@@ -82,7 +111,7 @@ PY
     exit 0
 fi
 case "${mode}" in
-    pin-ut|upstream-reuse|recipe-sanity|model-test) ;;
+    pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect) ;;
     *) printf 'Unknown K8s pod runtime mode: %s\n' "${mode}" >&2; exit 2 ;;
 esac
 
@@ -104,7 +133,7 @@ _validate_rel() {
 
 _validate_rel "SAIL_K8S_SOURCE_REL" "${SAIL_K8S_SOURCE_REL}"
 _validate_rel "SAIL_K8S_WHEELS_REL" "${SAIL_K8S_WHEELS_REL}"
-if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
+if [[ "${mode}" == pin-ut || "${mode}" == upstream-reuse || "${mode}" == ppu-probe-bisect ]]; then
     : "${SAIL_K8S_UPSTREAM_REL:?SAIL_K8S_UPSTREAM_REL is required}"
     _validate_rel "SAIL_K8S_UPSTREAM_REL" "${SAIL_K8S_UPSTREAM_REL}"
 fi
@@ -132,6 +161,15 @@ fi
     exit 2
 }
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
+if [[ "$mode" == ppu-probe-bisect ]]; then
+    if [[ -n "${SAIL_K8S_CURSOR_REL:-}" ]]; then
+        _validate_rel "SAIL_K8S_CURSOR_REL" "${SAIL_K8S_CURSOR_REL}"
+    fi
+    [[ "$PPU_CI_DEVICE_COUNT" == 1 && "$PPU_CI_REQUIRE_PR_ARTIFACT" == false && "$skip_wheel_install" == false ]] || {
+        echo 'ppu-probe-bisect requires one device and non-PR candidate wheels' >&2
+        exit 2
+    }
+fi
 if [[ "${skip_wheel_install}" == "true" ]]; then
     [[ "${mode}" == "recipe-sanity" && "${TIER:-}" == "model_sanity" &&
        "${PPU_CI_REQUIRE_PR_ARTIFACT}" == "false" &&
@@ -278,17 +316,29 @@ mv "${staged_root}/${SAIL_K8S_WHEELS_REL}" "${wheels_dir}"
 mkdir -p "${artifacts_dir}"
 chmod 0700 "${artifacts_dir}"
 
-if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
+if [[ "${mode}" == pin-ut || "${mode}" == upstream-reuse || "${mode}" == ppu-probe-bisect ]]; then
     if [[ ! -d "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" || -L "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" ]]; then
         echo "Staged upstream source directory is missing or invalid" >&2
         exit 2
     fi
     rm -rf "${upstream_dir}"
     mv "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" "${upstream_dir}"
-    [[ -f "${upstream_dir}/vllm/__init__.py" ]] || {
+    if [[ "$mode" == ppu-probe-bisect ]]; then
+        # prepare-bisect fetches objects without checking out a working tree.
+        [[ -d "${upstream_dir}/.git" && ! -L "${upstream_dir}/.git" ]] || {
+            echo 'Staged bisect repository is missing .git' >&2
+            exit 2
+        }
+        if [[ -n "${SAIL_K8S_CURSOR_REL:-}" ]]; then
+            cursor="${staged_root}/${SAIL_K8S_CURSOR_REL}"
+            [[ -d "$cursor" && ! -L "$cursor" ]] || { echo 'Invalid staged cursor directory' >&2; exit 2; }
+            [[ ! -e "${root_prefix}/cursor" && ! -L "${root_prefix}/cursor" ]] || exit 2
+            mv -- "$cursor" "${root_prefix}/cursor"
+        fi
+    elif [[ ! -f "${upstream_dir}/vllm/__init__.py" ]]; then
         echo "Staged upstream checkout is missing vllm/__init__.py" >&2
         exit 2
-    }
+    fi
 fi
 
 cleanup_and_pack() {
@@ -525,6 +575,28 @@ if [[ -n "${candidate_vllm_commit}" ]]; then
     export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${candidate_vllm_commit}"
 fi
 
+prepare_recipe_environment() {
+    dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
+    dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
+    if [[ -n "${PPU_CI_RECIPE_HARDWARE:-}" ]]; then
+        python -I -B - "${PPU_CI_RECIPE_HARDWARE}" <<'PY'
+import sys
+
+import torch
+
+expected = {"zhenwu_m890": (8, 9), "zhenwu_810e": (8, 0)}[sys.argv[1]]
+actual = [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())]
+if not actual or any(capability != expected for capability in actual):
+    raise SystemExit(f"Expected {sys.argv[1]} capability {expected}, got {actual}")
+PY
+    fi
+    export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
+    [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
+    [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    export DG_JIT_CACHE_DIR="${dg_cache_root}" DG_CACHE_DIR="${dg_cache_root}"
+}
+
 case "${mode}" in
     pin-ut)
         export VLLM_SOURCE_ROOT="${upstream_dir}"
@@ -554,30 +626,10 @@ case "${mode}" in
         bash "${source_dir}/scripts/ci/ppu_upstream_reuse.sh"
         ;;
     recipe-sanity)
-        dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
-        dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
         : "${MODEL_ID:?MODEL_ID is required for recipe-sanity}"
         : "${RECIPE_PATH:?RECIPE_PATH is required for recipe-sanity}"
         : "${POLICY_PATH:?POLICY_PATH is required for recipe-sanity}"
-        if [[ -n "${PPU_CI_RECIPE_HARDWARE:-}" ]]; then
-            python -I -B - "${PPU_CI_RECIPE_HARDWARE}" <<'PY'
-import sys
-
-import torch
-
-expected = {"zhenwu_m890": (8, 9), "zhenwu_810e": (8, 0)}[sys.argv[1]]
-actual = [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())]
-if not actual or any(capability != expected for capability in actual):
-    raise SystemExit(f"Expected {sys.argv[1]} capability {expected}, got {actual}")
-PY
-        fi
-        export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
-        [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
-        [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
-        export HF_HUB_OFFLINE=1
-        export TRANSFORMERS_OFFLINE=1
-        export DG_JIT_CACHE_DIR="${dg_cache_root}"
-        export DG_CACHE_DIR="${dg_cache_root}"
+        prepare_recipe_environment
         export PPU_RECIPE_SOURCE_SHA="${PPU_CI_SOURCE_SHA}"
         export PPU_CI_DEVICE_COUNT
         export TIER="${TIER:-fast_sanity}"
@@ -604,6 +656,63 @@ PY
             recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
         fi
         "${recipe_command[@]}"
+        ;;
+    ppu-probe-bisect)
+        [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo 'Invalid bisect target SHA' >&2; exit 2
+        }
+        [[ "${CONTROL_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo 'Invalid bisect control SHA' >&2; exit 2
+        }
+        PPU_CI_RECIPE_HARDWARE="${PPU_CI_RECIPE_HARDWARE:-zhenwu_m890}"
+        [[ "${PPU_CI_RECIPE_HARDWARE}" == zhenwu_m890 ]] || {
+            echo 'ppu-probe-bisect requires zhenwu_m890 hardware' >&2; exit 2
+        }
+        prepare_recipe_environment
+        if [[ -f "${upstream_dir}/.git/HEAD" ]] && ! git -C "${upstream_dir}" remote get-url origin >/dev/null 2>&1; then
+            git -C "${upstream_dir}" remote add origin "${SAIL_UPSTREAM_GIT_URL:-https://github.com/vllm-project/vllm.git}"
+        fi
+        export PPU_CI_SOURCE_SHA PPU_CI_WHEEL_SOURCE_SHA PPU_CI_DEVICE_COUNT PPU_CI_RECIPE_HARDWARE
+        export SAIL_ROOT="${source_dir}" SAIL_UPSTREAM_DIR="${upstream_dir}" SAIL_WHEELS_DIR="${wheels_dir}/vllm-sail"
+        (
+            bisect_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/ppu-probe-bisect.XXXXXX")"
+            trap 'rm -rf -- "$bisect_work_dir"' EXIT
+            art_real="$(realpath "${artifacts_dir}")"
+            work_real="$(realpath "${bisect_work_dir}")"
+            if [[ "${work_real}" == "${art_real}" || "${work_real}" == "${art_real}/"* || "${art_real}" == "${work_real}/"* ]]; then
+                echo 'SAIL_BISECT_WORK_DIR must reside outside artifacts_dir' >&2
+                exit 2
+            fi
+            export SAIL_BISECT_WORK_DIR="${bisect_work_dir}"
+            cursor_args=()
+            if [[ -n "${SAIL_K8S_CURSOR_REL:-}" && -f "${root_prefix}/cursor/cursor.json" && ! -L "${root_prefix}/cursor/cursor.json" ]]; then
+                cursor_args=(--cursor-file "${root_prefix}/cursor/cursor.json")
+            fi
+            # Evaluated by bisect separately for each candidate, not by this shell.
+            # shellcheck disable=SC2016
+            probe_cmd='
+              set -euo pipefail
+              python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" ppu-bisect-probe \
+                --in-container \
+                --vllm-repo "${SAIL_UPSTREAM_DIR}" \
+                --sail-root "${SAIL_ROOT}" \
+                --sail-wheels-dir "${SAIL_WHEELS_DIR}" \
+                --bisect-dir "${SAIL_BISECT_WORK_DIR}" \
+                --candidate-sha "${CANDIDATE_SHA}" \
+                --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
+                --output-json "${PROBE_RESULT_JSON}"
+            '
+            python3 "${source_dir}/scripts/ci/ppu_upstream_post_merge.py" bisect \
+                --vllm-repo "${upstream_dir}" \
+                --last-green-sha "${CONTROL_SHA}" \
+                --fallback-green-shas "${FALLBACK_GREEN_SHAS:-}" \
+                ${cursor_args[@]+"${cursor_args[@]}"} \
+                --verified-pin-file "${source_dir}/.github/vllm-main-verified.commit" \
+                --red-sha "${TARGET_SHA}" \
+                --probe-cmd "${probe_cmd}" \
+                --default-stage ppu_probe_smoke \
+                --output-json "${artifacts_dir}/bisect-result.json" >/dev/null || true
+        )
         ;;
     model-test)
         MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}

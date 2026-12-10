@@ -2,6 +2,8 @@
 """Stdlib-only PPU CI control plane; executor runs are the sole run database."""
 
 import argparse
+import gzip
+import http.client
 import json
 import os
 import re
@@ -20,18 +22,7 @@ WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
-    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
-    ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
-    ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
-    "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
-    "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json "
-    "scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh "
-    "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
-    "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
-    "requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml "
-    "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml "
-    "tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
+    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 SKIP_PPU_PREFIXES = tuple(
@@ -40,10 +31,7 @@ SKIP_PPU_PREFIXES = tuple(
 SKIP_PPU_FILES = {
     *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
     *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
-    *(
-        f"tests/ut/test_{n}.py"
-        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity model_sanity_runner nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_sanity ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
-    ),
+    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_runtime_container.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_upstream_reuse_harness.py".split(),
 }
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
@@ -99,36 +87,42 @@ def parse_command(event):
 class GitHub:
     """REST/GraphQL JSON transport. HTTP failures retain their status code."""
 
-    def __init__(self, token, api_url="https://api.github.com"):
-        self.token, self.api_url = token, api_url.rstrip("/")
+    def __init__(self, token, api_url="https://api.github.com", *, sleep=time.sleep):
+        self.token, self.api_url, self.sleep = token, api_url.rstrip("/"), sleep
 
     def request(self, method, path, data=None, params=None):
         base = self.api_url.removesuffix("/v3") if path == "/graphql" else self.api_url
-        url = base + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(data).encode() if data is not None else None,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = response.read()
-        return json.loads(body) if body else None
+        url = base + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
+        payload = json.dumps(data).encode() if data is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        attempts = 3 if method == "GET" else 1
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, payload, headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    body, hdrs = response.read(), getattr(response, "headers", None)
+                    enc = hdrs.get("Content-Encoding", "") if hdrs is not None else ""
+                if body and "gzip" in enc.lower():
+                    body = gzip.decompress(body)
+                return json.loads(body) if body else None
+            except urllib.error.HTTPError:
+                raise
+            except (http.client.HTTPException, OSError, EOFError):
+                if attempt + 1 == attempts:
+                    raise
+                self.sleep(0.5 * (attempt + 1))
 
     def graphql(self, query, variables):
-        result = self.request(
-            "POST", "/graphql", {"query": query, "variables": variables}
-        )
-        if result.get("errors"):
+        res = self.request("POST", "/graphql", {"query": query, "variables": variables})
+        if res.get("errors"):
             raise RuntimeError("GitHub GraphQL request failed")
-        return result["data"]
+        return res["data"]
 
 
 class Controller:
@@ -137,17 +131,14 @@ class Controller:
     command_help = HELP
 
     def __init__(self, github, event, env=None, sleep=time.sleep):
-        self.gh, self.event = github, event
+        self.gh, self.event, self.sleep = github, event, sleep
         self.env = os.environ if env is None else env
-        self.sleep = sleep
         self.repo = self.env["GITHUB_REPOSITORY"]
-        self.root = f"/repos/{self.repo}"
         server = self.env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-        self.url = f"{server}/{self.repo}"
+        self.root, self.url = f"/repos/{self.repo}", f"{server}/{self.repo}"
         self._trees, self._path_cache = {}, {}
-        self.trusted = set(
-            re.split(r"[,\s]+", self.env.get("CI_TRUSTED_USERS", "").lower())
-        )
+        raw_trusted = self.env.get("CI_TRUSTED_USERS", "").lower()
+        self.trusted = set(re.split(r"[,\s]+", raw_trusted))
 
     def api(self, method, path, data=None, params=None):
         return self.gh.request(method, self.root + path, data, params)
@@ -196,16 +187,12 @@ class Controller:
             "reviewDecision"
         )
         if decision == "APPROVED":
-            latest = {}
+            latest, states = {}, {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+            reviews = self.pages(f"/pulls/{pr['number']}/reviews")
             for review in sorted(
-                self.pages(f"/pulls/{pr['number']}/reviews"),
-                key=lambda r: (r.get("submitted_at") or "", r["id"]),
+                reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])
             ):
-                if review.get("user") and review["state"] in (
-                    "APPROVED",
-                    "CHANGES_REQUESTED",
-                    "DISMISSED",
-                ):
+                if review.get("user") and review["state"] in states:
                     latest[review["user"]["login"].lower()] = review["state"]
             for reviewer, state in latest.items():
                 if state == "APPROVED" and (
@@ -218,8 +205,10 @@ class Controller:
 
     @cached_property
     def default_branch(self):
+        repo = self.event.get("repository")
         return (
-            self.event.get("repository", {}).get("default_branch")
+            (repo.get("default_branch") if isinstance(repo, dict) else None)
+            or self.env.get("DEFAULT_BRANCH", "").strip()
             or self.api("GET", "")["default_branch"]
         )
 
@@ -302,10 +291,7 @@ class Controller:
         )
         rebuild_prefixes = ("cmake/", "csrc/")
         rebuild_files = set(
-            ".github/vllm-main-verified.commit .github/workflows/_ppu-build.yaml CMakeLists.txt pyproject.toml "
-            "requirements/build.txt setup.py scripts/ci/build_ppu_wheels.sh scripts/ci/ppu_image_stack.py "
-            "scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_native_fingerprint_compat.json vllm_sail/native/manifest.py "
-            "vllm_sail/native/plugin_manifest.py vllm_sail/native/resources.py vllm_sail/native/toolchain.py".split()
+            ".github/vllm-main-verified.commit .github/workflows/_ppu-build.yaml CMakeLists.txt pyproject.toml requirements/build.txt setup.py scripts/ci/build_ppu_wheels.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_native_fingerprint_compat.json vllm_sail/native/manifest.py vllm_sail/native/plugin_manifest.py vllm_sail/native/resources.py vllm_sail/native/toolchain.py".split()
         )
 
         def native_input(path):
@@ -510,10 +496,11 @@ class Controller:
                     queued_url = run["html_url"]
             if queued_url and not pending_sup:
                 break
-        if queued_url:
-            return warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
-        return warning + (
-            f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
+        return (
+            warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
+            if queued_url
+            else warning
+            + f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
         )
 
     def cancel(self, pr, login):
@@ -607,20 +594,19 @@ class Controller:
         if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
             cjson = ""
         run_all = not skip and not cjson
-        fixture_dir = "tests/upstream_reuse/config_fixtures/"
-        launcher = "scripts/ci/ppu_upstream_reuse.sh"
+        fdir = "tests/upstream_reuse/config_fixtures/"
+        lnch = "scripts/ci/ppu_upstream_reuse.sh"
+        rm = "tests/upstream_reuse/REUSE_MANIFEST.toml"
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
             and all(
-                path == "tests/upstream_reuse/REUSE_MANIFEST.toml"
-                or (path.startswith(fixture_dir) and path.endswith(".json"))
-                for path in paths
+                p == rm or (p.startswith(fdir) and p.endswith(".json")) for p in paths
             )
             and best_effort(
                 lambda: (
-                    self.tree_entries(h)[launcher]
-                    == self.tree_entries(self.env["GITHUB_SHA"])[launcher]
+                    self.tree_entries(h)[lnch]
+                    == self.tree_entries(self.env["GITHUB_SHA"])[lnch]
                 )
             )
         )
@@ -670,17 +656,32 @@ class Controller:
         best_effort(comment)
 
 
+def load_event(mode, env):
+    try:
+        with open(env.get("GITHUB_EVENT_PATH") or "") as stream:
+            event = json.load(stream)
+    except FileNotFoundError:
+        raw = env.get("INPUTS_JSON") if mode in {"validate", "report"} else None
+        if not raw:
+            raise
+        inputs = json.loads(raw)
+        if not isinstance(inputs, dict):
+            raise Rejected("Invalid executor inputs") from None
+        event = {"inputs": inputs}
+    if not isinstance(event, dict):
+        raise ValueError("Invalid event payload")
+    return event
+
+
 def main(argv=None, env=None, github=None, sleep=time.sleep, *, controller=Controller):
     env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("command", "notify", "validate", "report"))
     mode = parser.parse_args(argv).mode
     try:
-        with open(env["GITHUB_EVENT_PATH"]) as stream:
-            event = json.load(stream)
-        github = github or GitHub(
-            env["GITHUB_TOKEN"], env.get("GITHUB_API_URL", "https://api.github.com")
-        )
+        event = load_event(mode, env)
+        api_url = env.get("GITHUB_API_URL", "https://api.github.com")
+        github = github or GitHub(env["GITHUB_TOKEN"], api_url)
         getattr(controller(github, event, env, sleep), mode)()
     except Exception as exc:
         if mode != "validate":
