@@ -900,7 +900,7 @@ def test_gate5_intentional_failure_three_channel_zero_leak_and_fail_closed_wipe(
 # ---------------------------------------------------------------------------
 
 
-def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path):
+def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path, capsys):
     sha_main_1 = _sha(101)
     sha_main_2 = _sha(102)
     sha_tag_obj = _sha(200)
@@ -933,6 +933,7 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path):
             "csrc/rocm/attention.cu",
             "README.md",
         ],
+        active_pr_runs=2,
     )
     assert d1["selected_gear"] == "probe"
     assert d1["run_cpu"] is True
@@ -951,10 +952,9 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path):
     assert cursor1["last_cpu_checked_sha"] == sha_main_1
     assert cursor1["last_ppu_tested_sha"] == VERIFIED_PIN
 
-    # 2. Next upstream commit touches vllm/config/model.py -> cumulative diff forces PPU smoke;
-    #    if SAIL PR CI is active, probe yields PPU slot without advancing last_ppu_tested_sha!
+    # 2. A runtime change triggers PPU smoke even when PR CI is active.
     parsed2 = {**parsed, "main_sha": sha_main_2}
-    d_defer = post_merge.route_three_gears(
+    d_run = post_merge.route_three_gears(
         ls_remote_data=parsed2,
         verified_pin=VERIFIED_PIN,
         release_baseline_tag="v0.33.0",
@@ -963,21 +963,21 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path):
         changed_paths_since_ppu=["docs/design.md", "vllm/config/model.py"],
         active_pr_runs=2,
     )
-    assert d_defer["run_ppu"] is False
-    assert d_defer["ppu_skip_reason"] == "deferred_for_sail_pr_ci"
-
-    # Once PR CI finishes (active_pr_runs=0), PPU smoke runs on sha_main_2!
-    d_run = post_merge.route_three_gears(
-        ls_remote_data=parsed2,
-        verified_pin=VERIFIED_PIN,
-        release_baseline_tag="v0.33.0",
-        schedule_cron=post_merge.PROBE_CRON,
-        cursor=cursor1,
-        changed_paths_since_ppu=["docs/design.md", "vllm/compilation/backends.py"],
-        active_pr_runs=0,
-    )
     assert d_run["run_ppu"] is True
     assert d_run["ppu_skip_reason"] == "none"
+
+    # Older callers may still pass the CLI flag without changing the decision.
+    refs_file = tmp_path / "ls-remote.txt"
+    refs_file.write_text(f"{sha_main_2}\trefs/heads/main\n", encoding="utf-8")
+    assert (
+        post_merge.main(
+            ["route", "--ls-remote-file", str(refs_file), "--active-pr-runs", "2"]
+        )
+        == 0
+    )
+    cli_route = json.loads(capsys.readouterr().out)
+    assert cli_route["run_ppu"] is True
+    assert cli_route["ppu_skip_reason"] == "none"
 
     cursor2 = post_merge.advance_cursor(
         cursor1,
@@ -989,6 +989,17 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path):
     )
     assert cursor2["last_ppu_tested_sha"] == sha_main_2
     assert cursor2["last_ppu_green_sha"] == sha_main_2
+
+    repoll = post_merge.route_three_gears(
+        ls_remote_data=parsed2,
+        verified_pin=VERIFIED_PIN,
+        release_baseline_tag="v0.33.0",
+        schedule_cron=post_merge.PROBE_CRON,
+        cursor=cursor2,
+        active_pr_runs=2,
+    )
+    assert repoll["run_cpu"] is False and repoll["run_ppu"] is False
+    assert repoll["ppu_skip_reason"] == "already_tested"
 
     # 3. New v0.34.0rc0 & v0.34.0rc1 tags appear -> auto-routes to newest untested v0.34.0rc1!
     parsed_rc = {
@@ -1205,12 +1216,17 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
     assert "slice(0, 60000)" not in wf_raw
     assert "_ppu-upstream-reuse.yaml" not in wf_raw
     assert wf["permissions"] == {"contents": "read", "actions": "read"}
+    assert "ppu-pr-ci.yaml" not in wf_raw
+    assert "--active-pr-runs" not in wf_raw
+    assert "active-pr-runs.txt" not in wf_raw
 
     crons = [entry["cron"] for entry in triggers["schedule"]]
     assert post_merge.PROBE_CRON in crons
     assert post_merge.DAILY_PIN_CRON in crons
 
     jobs = wf["jobs"]
+    prior = next(step for step in jobs["route"]["steps"] if step.get("id") == "prior")
+    assert prior["name"] == "Discover prior cursor"
     for job in jobs.values():
         assert "statuses" not in job.get("permissions", {})
 
@@ -1523,10 +1539,41 @@ def test_review_r3_r4_r9_r10_promotion_eligibility_deferred_merge_and_cursor_dis
         == sha_b
     )
 
-    # R9: Split 2-run probe (CPU pass + PPU deferred, then PPU pass) promotes B!
-    _, out1, st1 = _cycle(active_pr_runs=1)
-    assert out1["status"] == "deferred"
-    d2, out2, st2 = _cycle(st1)
+    # R9: Active PR CI no longer splits CPU and PPU into separate probes.
+    d1, out1, st1 = _cycle(active_pr_runs=1)
+    assert d1["run_cpu"] is True and d1["run_ppu"] is True
+    assert out1["status"] == "pass"
+    assert out1["cpu_status"] == out1["ppu_status"] == "pass"
+    assert st1["last_ppu_green_sha"] == sha_b
+
+    # A historical deferral still preserves CPU success and permits PPU-only promotion.
+    historical = post_merge.evaluate_workflow_outcome(
+        selected_gear="probe",
+        target_sha=sha_b,
+        run_cpu=True,
+        run_ppu=False,
+        ppu_skip_reason="deferred_for_sail_pr_ci",
+        build_result="success",
+        cpu_result="success",
+    )
+    assert historical == {
+        "status": "deferred",
+        "cpu_status": "pass",
+        "ppu_status": "skipped",
+        "ppu_skip_reason": "deferred_for_sail_pr_ci",
+        "failure_stage": "none",
+    }
+    split_cursor = post_merge.advance_cursor(
+        None,
+        verified_pin=VERIFIED_PIN,
+        selected_gear="probe",
+        target_sha=sha_b,
+        status="deferred",
+        cpu_status="pass",
+        ppu_status="skipped",
+        ppu_skip_reason="deferred_for_sail_pr_ci",
+    )
+    d2, out2, st2 = _cycle(split_cursor)
     assert d2["run_cpu"] is False and d2["run_ppu"] is True
     assert out2["status"] == "pass"
     assert (
@@ -5709,7 +5756,10 @@ function page(items, key, { page = 1, per_page = 100 }) {
 }
 const actions = {
   async listWorkflowRuns(input) {
-    if (input.workflow_id === 'ppu-pr-ci.yaml') return page([], 'workflow_runs', input);
+    if (input.workflow_id !== 'upstream-canary.yaml') {
+      process.exitCode = 1;
+      throw new Error(`Unexpected workflow query: ${input.workflow_id}`);
+    }
     calls.push(['listRuns', input.page || 1, input.per_page]);
     failIf('runs', 'workflow runs');
     const rows = runs.filter(r => !r.status || r.status === input.status).map(({ artifacts, ...run }) => run);
