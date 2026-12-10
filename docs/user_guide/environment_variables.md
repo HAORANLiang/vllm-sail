@@ -99,6 +99,13 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_ENABLE_MOE_MARLIN` | `0` | `0`, `1` | `VLLM_PPU_ENABLE_MOE_MARLIN` | Legacy selection gate; does not enable excluded native Marlin kernels. |
 | `VLLM_SAIL_FUSED_GDN_DECODE` | `1` | `0`, `1` | `VLLM_PPU_FUSED_GDN_DECODE` | Legacy getter; GDN decode dispatch now uses `VLLM_GDN_DECODE_KERNEL` and `VLLM_SAIL_USE_PLA`. |
 
+## Quantization
+
+| Variable | Default | Values | Aliases | Description |
+| --- | --- | --- | --- | --- |
+| `VLLM_SAIL_OPT_PER_TOKEN_FP8` | `0` | `0`, `1` | `VLLM_PPU_OPT_PER_TOKEN_FP8` | On Zhenwu M890, use the native row quantizer for contiguous BF16 activations with dynamic per-token E4M3 scaling. |
+| `VLLM_SAIL_FUSE_SHARED_SILU_FP8` | `0` | `0`, `1` | `VLLM_PPU_FUSE_SHARED_SILU_FP8` | On Zhenwu M890, fuse clamped SwiGLU with per-token FP8 quantization for DeepSeek V4/V4.1 shared experts whose down projection accepts prequantized activations. |
+
 ## Profiling
 
 | Variable | Default | Values | Aliases | Description |
