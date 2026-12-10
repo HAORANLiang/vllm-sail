@@ -538,7 +538,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["qwen3.8-27b"],
         ),
         (
-            ["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"],
+            ["tests/ppu/recipes/moonshotai/Kimi-K3.1-Pro.yaml"],
             [],
         ),
     ],

@@ -5636,7 +5636,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_all_empty),
             "RUN_ALL_TESTS": "true",
-            "CHANGED_FILES_JSON": '["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"]',
+            "CHANGED_FILES_JSON": '["tests/ppu/recipes/moonshotai/Kimi-K3.1-Pro.yaml"]',
             "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
         },
         capture_output=True,
