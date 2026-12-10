@@ -134,6 +134,159 @@ def test_k8s_pod_entrypoint_bash_syntax():
 
 
 @pytest.mark.parametrize(
+    "case", ["no-cursor", "cursor", "missing-git", "two-devices", "symlink-cursor"]
+)
+def test_k8s_bisect_stages_fetched_objects_and_packs_only_result(tmp_path, case):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "ppu-probe-bisect")
+    upstream = staged / ".ppu-test-upstream-100-1"
+    upstream.mkdir()
+    if case != "missing-git":
+        (upstream / ".git").mkdir()  # no checked-out vllm/__init__.py
+    cursor = staged / ".ppu-test-cursor-100-1"
+    if case == "cursor":
+        cursor.mkdir()
+        (cursor / "cursor.json").write_text("{}")
+    elif case == "symlink-cursor":
+        cursor.symlink_to(upstream)
+    _install_fake_torch(tmp_path, bin_dir, host_device_count=1)
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "SAIL_K8S_UPSTREAM_REL": upstream.name,
+        "SAIL_K8S_CURSOR_REL": cursor.name
+        if case in ("cursor", "symlink-cursor")
+        else "",
+        "TARGET_SHA": CANDIDATE_SHA,
+        "CONTROL_SHA": VLLM_SHA,
+        "FALLBACK_GREEN_SHAS": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "2" if case == "two-devices" else "1",
+        "NVIDIA_VISIBLE_DEVICES": "3",
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_WHEEL_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "PPU_CI_HF_HOME": str(tmp_path),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
+        "TMPDIR": str(tmp_path),
+    }
+    # Exercise the actual nested probe command without installing or executing model code.
+    (
+        staged / env["SAIL_K8S_SOURCE_REL"] / "scripts/ci/ppu_upstream_post_merge.py"
+    ).write_text("""
+import json, os, subprocess, sys
+from pathlib import Path
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+e = os.environ
+work = Path(e["SAIL_BISECT_WORK_DIR"])
+out = Path(arg("--output-json"))
+assert arg("--vllm-repo") == e["SAIL_UPSTREAM_DIR"]
+if sys.argv[1] == "bisect":
+    assert out.parent not in work.parents and work != out.parent
+    assert arg("--red-sha") == e["TARGET_SHA"] and arg("--last-green-sha") == e["CONTROL_SHA"]
+    assert arg("--fallback-green-shas") == e["FALLBACK_GREEN_SHAS"]
+    if e["SAIL_K8S_CURSOR_REL"]:
+        assert Path(arg("--cursor-file")).read_text() == "{}"
+    else:
+        assert "--cursor-file" not in sys.argv
+    probe = work / "probe.json"
+    subprocess.run(["bash", "-c", arg("--probe-cmd")], check=True,
+                   env={**e, "PROBE_RESULT_JSON": str(probe), "CANDIDATE_SHA": e["TARGET_SHA"]})
+    out.write_bytes(probe.read_bytes())
+else:
+    assert sys.argv[1:3] == ["ppu-bisect-probe", "--in-container"]
+    assert arg("--candidate-sha") == e["TARGET_SHA"] and Path(arg("--bisect-dir")) == work
+    assert arg("--sail-root") == e["SAIL_ROOT"] and arg("--sail-wheels-dir") == e["SAIL_WHEELS_DIR"]
+    assert e["CUDA_VISIBLE_DEVICES"] == "0" and e["NVIDIA_VISIBLE_DEVICES"] == "void"
+    assert e["HF_HOME"] == e["PPU_CI_HF_HOME"] and e["HF_HUB_OFFLINE"] == e["TRANSFORMERS_OFFLINE"] == "1"
+    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == e["PPU_CI_DG_CACHE_DIR"]
+    out.write_text(json.dumps({"tested": arg("--candidate-sha")}))
+""")
+    proc = subprocess.run(
+        ["bash", str(ENTRYPOINT), "ppu-probe-bisect"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    errors = {
+        "missing-git": "missing .git",
+        "two-devices": "requires one device",
+        "symlink-cursor": "Invalid staged cursor",
+    }
+    if case in errors:
+        assert proc.returncode == 2 and errors[case] in proc.stderr
+    else:
+        assert proc.returncode == 0, proc.stderr
+        bundle = _extract_stdout_bundle(proc.stdout)
+        assert set(bundle) == {"bisect-result.json"}, proc.stderr
+        assert json.loads(bundle["bisect-result.json"]) == {"tested": CANDIDATE_SHA}
+        assert not list(tmp_path.glob("ppu-probe-bisect.*"))
+
+
+@pytest.mark.parametrize("bad_case", ["empty-hw-on-810e", "tmpdir-in-artifacts"])
+def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_case):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "ppu-probe-bisect")
+    upstream = staged / ".ppu-test-upstream-100-1"
+    upstream.mkdir()
+    (upstream / ".git").mkdir()
+    _install_fake_torch(tmp_path, bin_dir, host_device_count=1)
+    if bad_case == "empty-hw-on-810e":
+        torch_init = tmp_path / "fake_torch_site" / "torch" / "__init__.py"
+        torch_init.write_text(
+            torch_init.read_text(encoding="utf-8").replace(
+                "def get_device_capability(i): return (8, 9)",
+                "def get_device_capability(i): return (8, 0)",
+            ),
+            encoding="utf-8",
+        )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "SAIL_K8S_UPSTREAM_REL": upstream.name,
+        "TARGET_SHA": CANDIDATE_SHA,
+        "CONTROL_SHA": VLLM_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_WHEEL_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "PPU_CI_HF_HOME": str(tmp_path),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "PPU_CI_RECIPE_HARDWARE": ""
+        if bad_case == "empty-hw-on-810e"
+        else "zhenwu_m890",
+        "TMPDIR": str(root / "artifacts")
+        if bad_case == "tmpdir-in-artifacts"
+        else str(tmp_path),
+    }
+    (
+        staged / env["SAIL_K8S_SOURCE_REL"] / "scripts/ci/ppu_upstream_post_merge.py"
+    ).write_text("raise SystemExit(0)\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["bash", str(ENTRYPOINT), "ppu-probe-bisect"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if bad_case == "empty-hw-on-810e":
+        assert proc.returncode != 0
+        assert "Expected zhenwu_m890 capability" in proc.stderr
+    else:
+        assert proc.returncode == 2
+        assert "outside artifacts_dir" in proc.stderr
+
+
+@pytest.mark.parametrize(
     "mode,inner_script,extra_env",
     [
         (
@@ -353,7 +506,9 @@ fi
         assert json.loads((output / path).read_bytes()) == {}
 
 
-def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("revision", ["a" * 40, "local-ci-20261029"])
+def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     script = tmp_path / "entrypoint.sh"
     # Relocate the fixed infrastructure roots for the offline fixture, without
     # offering a workflow input or runtime env override for physical host paths.
@@ -369,12 +524,15 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
     out = tmp_path / "outputs"
     env = {
         **os.environ,
-        "PR_CANDIDATE": "true",
         "MODEL_ID": "example/model",
+        "ART_NONCE": ART_NONCE,
         "GITHUB_OUTPUT": str(out),
     }
     missing = subprocess.run(
-        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, text=True
+        ["bash", str(script), "recipe-mount-probe"],
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert (
         missing.returncode != 0
@@ -383,18 +541,104 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
     )
     model = dataset / "hf_cache/hub/models--example--model"
     (model / "refs").mkdir(parents=True)
-    (model / "refs/main").write_text("a" * 40)
     (model / "snapshots").mkdir()
-    snapshot = dataset / "checkpoints/one-model"
-    snapshot.mkdir(parents=True)
-    (model / "snapshots" / ("a" * 40)).symlink_to(snapshot)
+    snapshot = model / "snapshots" / revision
+    if external:
+        checkpoint = dataset / "checkpoints/one-model"
+        checkpoint.mkdir(parents=True)
+        snapshot.symlink_to(checkpoint)
+    else:
+        snapshot.mkdir()
     (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    # This would reach the same directory if a revision could contain a path.
+    (model / "refs/main").write_text(f"{revision}/.")
+    invalid = subprocess.run(
+        ["bash", str(script), "recipe-mount-probe"], env=env, capture_output=True
+    )
+    assert invalid.returncode == 2 and not invalid.stdout
+    (model / "refs/main").write_text(revision)
+    if external:
+        snapshot.unlink()
+        snapshot.symlink_to(tmp_path)
+        outside = subprocess.run(
+            ["bash", str(script), "recipe-mount-probe"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert outside.returncode == 2 and not outside.stdout
+        assert (
+            outside.stderr.strip()
+            == "Resolved snapshot is not a permitted checkpoint mount"
+        )
+        snapshot.unlink()
+        snapshot.symlink_to(checkpoint)
+    probe = subprocess.run(
+        ["bash", str(script), "recipe-mount-probe"],
+        env=env,
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert not out.exists()
+    log_dir = tmp_path / "logs"
+    job = log_dir / "mount-probe"
+    job.mkdir(parents=True)
+    receipt = f"[worker-0] {probe.stdout.rstrip()}"
+    (job / "monitor.log").write_bytes(f"{receipt}\r\n{receipt}\n".encode())
+    # The CPU orchestration container has the receipt, but no model NAS.
+    dataset.rename(tmp_path / "worker-datasets")
     subprocess.run(
-        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, check=True
+        ["bash", str(script), "recipe-mounts"],
+        env={
+            **env,
+            "PR_CANDIDATE": "true",
+            "MOUNT_LOG_DIR": str(log_dir),
+            "MOUNT_JOB_NAME": job.name,
+        },
+        capture_output=True,
+        check=True,
     )
     mounts = out.read_text().strip().removeprefix("volumes=").split(",")
-    assert len(mounts) == 4 and f"{dataset}:{dataset}:ro" not in mounts
-    assert f"{snapshot}:{snapshot}:ro" in mounts
+    hf = dataset / "hf_cache"
+    gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+    assert mounts[:2] == [f"{hf}:{hf}:ro", f"{gsm}:{gsm}:ro"]
+    assert mounts[2].endswith(":rw")
+    assert mounts[3:] == ([f"{checkpoint}:{checkpoint}:ro"] if external else [])
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        "",
+        f"[worker-0] PPU_RECIPE_MOUNT {'0' * 32} -\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets/checkpoints/../hf_cache\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} -\n"
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets/checkpoints/another\n",
+    ],
+)
+def test_pr_nightly_rejects_missing_or_invalid_mount_receipt(tmp_path, receipt):
+    job = tmp_path / "mount-probe"
+    job.mkdir()
+    (job / "monitor.log").write_text(receipt)
+    out = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", str(ENTRYPOINT), "recipe-mounts"],
+        env={
+            **os.environ,
+            "ART_NONCE": ART_NONCE,
+            "PR_CANDIDATE": "true",
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "MOUNT_JOB_NAME": job.name,
+            "GITHUB_OUTPUT": str(out),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert not out.exists()
+    assert str(tmp_path) not in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -440,11 +684,11 @@ def test_pr_nightly_810e_checkpoint_mount_fails_closed(tmp_path, case):
             (second / "config.json").write_text("{}")
     out = tmp_path / "outputs"
     result = subprocess.run(
-        ["bash", str(script), "recipe-mounts"],
+        ["bash", str(script), "recipe-mount-probe"],
         env={
             **os.environ,
-            "PR_CANDIDATE": "true",
             "MODEL_ID": model,
+            "ART_NONCE": ART_NONCE,
             "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890"
             if case == "m890"
             else "zhenwu_810e",
@@ -455,10 +699,7 @@ def test_pr_nightly_810e_checkpoint_mount_fails_closed(tmp_path, case):
     )
     if case in {"single", "alias"}:
         assert result.returncode == 0, result.stderr
-        mounts = out.read_text().strip().removeprefix("volumes=").split(",")
-        assert len(mounts) == 4
-        assert mounts[-1] == f"{checkpoint}:{checkpoint}:ro"
-        assert f"{dataset}:{dataset}:ro" not in mounts
+        assert result.stdout == f"PPU_RECIPE_MOUNT {ART_NONCE} {checkpoint}\n"
     else:
         assert result.returncode == 2 and not out.exists()
         assert str(tmp_path) not in result.stderr
@@ -673,6 +914,8 @@ def _install_fake_torch(
         "class _Cuda:\n"
         f"    _host_count = {host_device_count}\n"
         f"    _uuids = {uuids_literal}\n\n"
+        "    @staticmethod\n"
+        "    def get_device_capability(i): return (8, 9)\n\n"
         "    @classmethod\n"
         "    def device_count(cls) -> int:\n"
         '        raw = os.environ.get("CUDA_VISIBLE_DEVICES")\n'
@@ -701,9 +944,9 @@ def _install_fake_torch(
         py_shim = bin_dir / name
         py_shim.write_text(
             "#!/usr/bin/env bash\n"
-            'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-c" && "$#" -eq 4 ]]; then\n'
+            'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && ( "${3:-}" == "-c" || "${4:-}" == zhenwu_m890 ) ]]; then\n'
             f'  export PYTHONPATH="{site_dir}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
-            f'  exec "{sys.executable}" -B -c "$4"\n'
+            f'  shift 2; exec "{sys.executable}" -B "$@"\n'
             "fi\n"
             f'exec "{sys.executable}" "$@"\n',
             encoding="utf-8",

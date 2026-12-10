@@ -12,8 +12,9 @@ import pytest
 import yaml
 
 from scripts.ci.ppu_ci_command import Rejected
+from scripts.ci.ppu_ci_command import main as ci_main
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
-from scripts.ci.ppu_pr_nightly import resolve_cases
+from scripts.ci.ppu_pr_nightly import NightlyController, resolve_cases
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -243,6 +244,12 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert set(jobs) == {"validate", "select", "build", "recipe", "report"}
     assert jobs["validate"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
     assert "default_branch" in jobs["validate"]["if"]
+    validate_step = next(step for step in jobs["validate"]["steps"] if "run" in step)
+    assert validate_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert (
+        validate_step["env"]["DEFAULT_BRANCH"]
+        == "${{ github.event.repository.default_branch }}"
+    )
     assert jobs["select"]["needs"] == "validate"
     assert jobs["select"]["permissions"] == {"contents": "read"}
     assert jobs["select"]["outputs"] == {
@@ -273,6 +280,12 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert jobs["report"]["needs"] == ["validate", "select", "build", "recipe"]
     assert "needs.validate.result == 'success'" in jobs["report"]["if"]
     assert jobs["report"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    report_step = next(step for step in jobs["report"]["steps"] if "run" in step)
+    assert report_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert (
+        report_step["env"]["DEFAULT_BRANCH"]
+        == "${{ github.event.repository.default_branch }}"
+    )
     downloads = [
         step
         for step in jobs["report"]["steps"]
@@ -307,6 +320,38 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     )
 
 
+def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = workflow["jobs"]["sanity"]["steps"]
+    by_id = {step.get("id"): step for step in steps}
+    verify, image, probe, mounts, recipe = (
+        by_id[key]
+        for key in (
+            "verify-trusted",
+            "runtime-image",
+            "mount-probe",
+            "mounts",
+            "recipe",
+        )
+    )
+    source = next(step for step in steps if step["name"] == "Check out vLLM SAIL")
+    assert steps.index(verify) < steps.index(image) < steps.index(probe)
+    assert steps.index(probe) < steps.index(mounts) < steps.index(source)
+    assert probe["if"] == "inputs.selected_matrix != ''"
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
+    assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
+    assert recipe["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    for step_id in ("collect", "retain"):
+        assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
+    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert probe["with"]["image"] == recipe["with"]["image"]
+
+
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     recipe = yaml.safe_load(
         (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
@@ -316,9 +361,9 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         step for step in steps if step.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 2
-    assert checkouts[1]["with"]["ref"] == "${{ github.sha }}"
-    assert checkouts[1]["with"]["sparse-checkout"] == "scripts/ci"
-    assert checkouts[1]["with"]["persist-credentials"] is False
+    assert checkouts[0]["with"]["ref"] == "${{ github.sha }}"
+    assert checkouts[0]["with"]["sparse-checkout"] == "scripts/ci"
+    assert checkouts[0]["with"]["persist-credentials"] is False
 
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")
@@ -521,3 +566,101 @@ def test_resolves_qwen38_flash_next_recipes_and_rejects_retired_legacy() -> None
     for recipe_enabled in (True, False):
         with pytest.raises(Rejected, match="Unknown Nightly Recipe policy|disabled"):
             resolve_cases(ROOT, "qwen3.8-flash-next-dp-ep", recipe_enabled)
+
+
+def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
+    from tests.ut.test_ppu_ci_command import (
+        ENV,
+        PR,
+        SHA,
+        FakeGitHub,
+        permission,
+    )
+    from tests.ut.test_ppu_ci_command import (
+        ROOT as REPO_ROOT,
+    )
+
+    inputs = {
+        "pr_number": "7",
+        "head_sha": SHA,
+        "requester": "author",
+        "comment_id": "42",
+        "case_id": "glm-5.3",
+    }
+    gh = FakeGitHub()
+    gh.add("GET", REPO_ROOT + "/pulls/7", PR)
+    permission(gh, value="write")
+    gh.add(
+        "GET",
+        REPO_ROOT + "/issues/comments/42",
+        {
+            "id": 42,
+            "issue_url": f"https://api.github.example{REPO_ROOT}/issues/7",
+            "user": {"login": "author", "type": "User"},
+            "body": "/ci run nightly glm-5.3",
+        },
+    )
+    env = {
+        **ENV,
+        "GITHUB_API_URL": "https://api.github.example",
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(inputs),
+        "DEFAULT_BRANCH": "main",
+    }
+    assert (
+        ci_main(
+            ["validate"],
+            env=env,
+            github=gh,
+            sleep=lambda _: None,
+            controller=NightlyController,
+        )
+        == 0
+    )
+
+    summary = tmp_path / "summary.json"
+    summary.write_text(
+        json.dumps(
+            {
+                "status": "pass",
+                "gsm8k": {"score": 0.97, "samples": 1319},
+                "micro_e2e": "pass",
+            }
+        )
+    )
+    report_gh = FakeGitHub()
+    report_gh.page("/issues/7/comments", [])
+    report_gh.add("POST", REPO_ROOT + "/issues/7/comments", {})
+    report_env = {
+        **env,
+        "SUMMARY_PATH": str(summary),
+        "NEEDS": json.dumps(
+            {
+                "select": {
+                    "result": "success",
+                    "outputs": {"recipe_models": "glm-5.3"},
+                },
+                "build": {"result": "success"},
+                "recipe": {"result": "success"},
+            }
+        ),
+    }
+    assert (
+        ci_main(
+            ["report"],
+            env=report_env,
+            github=report_gh,
+            sleep=lambda _: None,
+            controller=NightlyController,
+        )
+        == 0
+    )
+    assert len(report_gh.writes("/issues/7/comments")) == 1
+    with pytest.raises(FileNotFoundError):
+        ci_main(
+            ["command"],
+            env=env,
+            github=FakeGitHub(),
+            sleep=lambda _: None,
+            controller=NightlyController,
+        )

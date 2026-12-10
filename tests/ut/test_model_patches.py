@@ -20,8 +20,11 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
+import os
 import pathlib
 import py_compile
+import subprocess
 import sys
 import types
 from enum import Enum
@@ -398,8 +401,6 @@ _EXPECTED_TARGETS = {
     ),
     ("vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner._select_tail_tier"),
     "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner.__init__",
-    "vllm.models.kimi_k3.nvidia.model.KimiMoE.__init__",
-    "vllm.models.kimi_k3.nvidia.model.KimiMoE.forward",
     "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_k_norm_quant_insert",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_q_quant_fold_weights",
@@ -525,168 +526,6 @@ def test_kimi_k3_quantized_up_proj_forces_tier_one(
         LatentMoERunner._select_tail_tier(runner, None, None)
         is LatentTailTier.ALLREDUCE_OVERLAP
     )
-
-
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
-    installed_model_patches, monkeypatch
-) -> None:
-    """Default-on MoE-local SP preserves the upstream shared-expert contract."""
-    from types import SimpleNamespace
-
-    from vllm.platforms import current_platform
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self=None: True)
-    monkeypatch.delenv("VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL", raising=False)
-    # No environment override: the default must enable eligible PP>1 MoE-local SP.
-    calls = []
-
-    def fake_init(self, *args, **kwargs):
-        use_sp = (
-            args[5] if len(args) > 5 else kwargs.get("use_sequence_parallel", False)
-        )
-        calls.append((args, kwargs))
-        self.use_mega_moe = True
-        self.tp_size = 8
-        self.use_sequence_parallel = use_sp
-        self.routed_output_transform = SimpleNamespace()
-
-    monkeypatch.setattr(patch_module, "_upstream_moe_init", fake_init)
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=2,
-            enable_expert_parallel=True,
-            tensor_parallel_size=8,
-        ),
-        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
-    )
-
-    keyword_moe = SimpleNamespace()
-    patch_module.moe_init(
-        keyword_moe,
-        vllm_config=config,
-        use_sequence_parallel=False,
-        run_gemm_rs_ar=True,
-    )
-    assert keyword_moe._moe_sequence_parallel is True
-    assert calls[-1][1]["use_sequence_parallel"] is True
-    assert calls[-1][1]["run_gemm_rs_ar"] is False
-
-    positional_moe = SimpleNamespace()
-    patch_module.moe_init(positional_moe, object(), config, None, "", 0, False, True)
-    assert positional_moe._moe_sequence_parallel is True
-    assert calls[-1][0][5] is True
-    assert calls[-1][0][6] is False
-    assert "use_sequence_parallel" not in calls[-1][1]
-    assert "run_gemm_rs_ar" not in calls[-1][1]
-
-    # Existing model-level SP already owns sharding; do not wrap it twice.
-    config.parallel_config.pipeline_parallel_size = 1
-    model_sp_moe = SimpleNamespace()
-    patch_module.moe_init(
-        model_sp_moe,
-        vllm_config=config,
-        use_sequence_parallel=True,
-        run_gemm_rs_ar=True,
-    )
-    assert model_sp_moe._moe_sequence_parallel is False
-    assert calls[-1][1]["use_sequence_parallel"] is True
-    assert calls[-1][1]["run_gemm_rs_ar"] is True
-
-    # Explicit opt-out preserves the upstream initializer arguments.
-    monkeypatch.setenv("VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL", "0")
-    config.parallel_config.pipeline_parallel_size = 2
-    baseline_moe = SimpleNamespace()
-    patch_module.moe_init(
-        baseline_moe,
-        vllm_config=config,
-        use_sequence_parallel=False,
-        run_gemm_rs_ar=True,
-    )
-    assert baseline_moe._moe_sequence_parallel is False
-    assert calls[-1][1]["use_sequence_parallel"] is False
-    assert calls[-1][1]["run_gemm_rs_ar"] is True
-
-
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_forward_shards_gathers_and_restores_padding(
-    installed_model_patches, monkeypatch
-) -> None:
-    """The wrapper crops SP padding and restores the full padding mask."""
-    from types import SimpleNamespace
-
-    import torch
-    from vllm.models.common.ops import sequence_parallel as sp_ops
-    from vllm.models.kimi_k3.nvidia.model import KimiMoE
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    hidden_states = torch.arange(10).reshape(5, 2)
-    local_states = hidden_states[:3]
-    local_output = local_states + 100
-    gathered = torch.arange(12).reshape(6, 2)
-    full_padding = torch.tensor([False, False, True, False, True])
-    local_padding = torch.tensor([False, False, True])
-    context = SimpleNamespace(is_padding=full_padding)
-    seen = {}
-
-    def fake_upstream(self, value):
-        seen["input"] = value
-        seen["padding"] = context.is_padding
-        return local_output
-
-    def fake_all_gather(value):
-        assert value is local_output
-        return gathered
-
-    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-    monkeypatch.setattr(patch_module, "_upstream_moe_forward", fake_upstream)
-    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(patch_module, "sp_all_gather", fake_all_gather)
-    monkeypatch.setattr(patch_module, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(patch_module, "get_forward_context", lambda: context)
-
-    moe = SimpleNamespace(_moe_sequence_parallel=True)
-    output = KimiMoE.forward(moe, hidden_states)
-    assert torch.equal(seen["input"], local_states)
-    assert torch.equal(seen["padding"], local_padding)
-    assert context.is_padding is full_padding
-    assert torch.equal(output, gathered[:5])
-
-    def fail_upstream(self, value):
-        raise RuntimeError("stop after local mask installation")
-
-    monkeypatch.setattr(patch_module, "_upstream_moe_forward", fail_upstream)
-    with pytest.raises(RuntimeError, match="stop after"):
-        KimiMoE.forward(moe, hidden_states)
-    assert context.is_padding is full_padding
-
-
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_forward_disabled_delegates_without_collectives(
-    installed_model_patches, monkeypatch
-) -> None:
-    from types import SimpleNamespace
-
-    from vllm.models.kimi_k3.nvidia.model import KimiMoE
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    expected = object()
-    monkeypatch.setattr(
-        patch_module, "_upstream_moe_forward", lambda self, value: expected
-    )
-
-    def fail_if_called(*args):
-        raise AssertionError("baseline must not enter the SP path")
-
-    for name in ("sp_shard", "sp_all_gather", "is_forward_context_available"):
-        monkeypatch.setattr(patch_module, name, fail_if_called)
-    moe = SimpleNamespace(_moe_sequence_parallel=False)
-    assert KimiMoE.forward(moe, object()) is expected
 
 
 def test_kimi_k3_megamoe_uses_already_reduced_shared_residual() -> None:
@@ -2934,3 +2773,85 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     expected = hidden * (2 if is_mtp else 3) + 3
     assert torch.equal(result, expected) and residual is hidden
     assert post is None and comb is None
+
+
+@pytest.mark.parametrize("has_extra", [False, True])
+def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
+    tmp_path: pathlib.Path, has_extra: bool
+) -> None:
+    """soft_fp8 must import when tl is a placeholder without tl.extra."""
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+
+    (fake_site / "torch.py").write_text(
+        "class dtype: pass\nfloat16 = 'fp16'\nfloat8_e4m3fn = 'fp8'\n",
+        encoding="utf-8",
+    )
+
+    vllm_pkg = fake_site / "vllm"
+    for sub in (
+        vllm_pkg,
+        vllm_pkg / "models",
+        vllm_pkg / "models" / "step5",
+        vllm_pkg / "models" / "step5" / "common",
+        vllm_pkg / "models" / "step5" / "common" / "ops",
+    ):
+        sub.mkdir()
+        (sub / "__init__.py").write_text("", encoding="utf-8")
+
+    (vllm_pkg / "platforms.py").write_text(
+        "current_platform = object()\n", encoding="utf-8"
+    )
+    (vllm_pkg / "models" / "step5" / "common" / "ops" / "indexer_norm_rope.py").write_text(
+        "def _layer_norm_stats(*a, **kw): pass\ndef _rms_norm_variance(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+    (vllm_pkg / "models" / "step5" / "common" / "ops" / "summary_update.py").write_text(
+        "def _maximum(*a, **kw): pass\ndef _update_decode_values(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+
+    triton_utils_dir = vllm_pkg / "triton_utils"
+    triton_utils_dir.mkdir()
+    extra_block = (
+        "tl.extra = types.SimpleNamespace("
+        "cuda=types.SimpleNamespace(libdevice='REAL_CUDA_LIBDEVICE'))\n"
+        if has_extra
+        else ""
+    )
+    (triton_utils_dir / "__init__.py").write_text(
+        "import types\n"
+        "tl = types.ModuleType('triton.language')\n"
+        f"{extra_block}"
+        "tldevice = 'PLACEHOLDER_TLDEVICE'\n"
+        "def _jit(*args, **kwargs):\n"
+        "    if args and callable(args[0]):\n"
+        "        return args[0]\n"
+        "    return lambda fn: fn\n"
+        "triton = types.SimpleNamespace(jit=_jit)\n",
+        encoding="utf-8",
+    )
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    check_code = (
+        "import json\n"
+        "from vllm_sail.models.step5.ops import soft_fp8\n"
+        "print(json.dumps({'libdevice': soft_fp8.libdevice}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd=str(tmp_path),
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{fake_site}{os.pathsep}{repo_root}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    expected_libdevice = (
+        "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
+    )
+    assert result == {"libdevice": expected_libdevice}
