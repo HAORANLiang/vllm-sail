@@ -1,4 +1,10 @@
 schema_version: ppu-serving/v1
+meta:
+  title: MiniMax-M3.1-Flash
+  provider: MiniMax
+  architecture: moe
+  tasks:
+    - text
 ppu:
   framework: vllm
   visibility: public
@@ -56,6 +62,9 @@ features:
           - '{"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic", "rejection_sample_method": "block"}'
 variants:
   default:
+    label: FP8-Channelwise
+    sources:
+      modelscope: T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: fp8
     hardware: zhenwu_m890
     assets:
@@ -70,6 +79,9 @@ variants:
       - deep_gemm_mega_moe
     extra_env: {}
   w8a8_int8:
+    label: W8A8-INT8
+    sources:
+      modelscope: T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology:

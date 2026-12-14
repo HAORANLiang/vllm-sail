@@ -1,4 +1,10 @@
 schema_version: ppu-serving/v1
+meta:
+  title: Kimi-K2.6
+  provider: Kimi
+  architecture: moe
+  tasks:
+    - text
 ppu:
   framework: vllm
   visibility: public
@@ -34,12 +40,17 @@ model:
   base_env: {}
 variants:
   default:
+    label: MXFP4-FP8
+    sources:
+      modelscope: T-HEAD/Kimi-K2.6-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: mxfp4
     extra_args: []
     extra_env:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
   w4a8_int8:
+    sources:
+      modelscope: T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
     precision: w4a8_int8
     hardware: zhenwu_810e
     topology:

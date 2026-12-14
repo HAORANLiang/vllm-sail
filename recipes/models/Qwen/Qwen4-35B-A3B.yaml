@@ -49,6 +49,8 @@ features:
           - '{"method": "mtp", "num_speculative_tokens": 3}'
 variants:
   default:
+    sources:
+      huggingface: Qwen/Qwen4-35B-A3B-FP8
     precision: fp8
     hardware: zhenwu_m890
     assets:
@@ -60,6 +62,8 @@ variants:
     extra_args: []
     extra_env: {}
   bf16_810e:
+    sources:
+      huggingface: Qwen/Qwen4-35B-A3B
     precision: bf16
     hardware: zhenwu_810e
     topology:

@@ -1,4 +1,12 @@
 schema_version: ppu-serving/v1
+meta:
+  title: Qwen3.8-27B
+  provider: Qwen
+  architecture: hybrid
+  context_length: 262144
+  tasks:
+    - text
+    - multimodal
 ppu:
   framework: vllm
   visibility: public
@@ -22,8 +30,17 @@ model:
     - --trust-remote-code
 variants:
   default:
+    label: BF16
+    sources:
+      huggingface: Qwen/Qwen3.8-27B
+      modelscope: Qwen/Qwen3.8-27B
     precision: bf16
   tp1:
+    label: BF16 (TP1 Probe)
+    doc_tier: ci_only
+    sources:
+      huggingface: Qwen/Qwen3.8-27B
+      modelscope: Qwen/Qwen3.8-27B
     precision: bf16
     hardware: zhenwu_m890
     topology:

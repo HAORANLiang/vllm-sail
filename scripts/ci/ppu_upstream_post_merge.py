@@ -9731,7 +9731,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir "${OUT_DIR}" .
                 EXPECTED_SAIL_COMMIT=sail_sha,
                 REQUIRE_PR_ARTIFACT="false",
                 MODEL_ID="Qwen/Qwen3.8-27B",
-                RECIPE_PATH="tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+                RECIPE_PATH="recipes/models/Qwen/Qwen3.8-27B.yaml",
                 POLICY_PATH="tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml",
                 TIER="fast_sanity",
                 PPU_CI_DEVICE_COUNT="1",

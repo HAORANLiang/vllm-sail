@@ -1,4 +1,10 @@
 schema_version: ppu-serving/v1
+meta:
+  title: GLM-5.3
+  provider: GLM
+  architecture: moe
+  tasks:
+    - text
 ppu:
   framework: vllm
   visibility: public
@@ -52,6 +58,9 @@ features:
           - '{"method":"mtp","num_speculative_tokens":2}'
 variants:
   default:
+    label: MXFP4-FP8
+    sources:
+      modelscope: T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: mxfp4
     hardware: zhenwu_m890
     assets:
@@ -63,6 +72,9 @@ variants:
     extra_args: []
     extra_env: {}
   fp8:
+    label: FP8-Channelwise
+    sources:
+      modelscope: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: fp8
     hardware: zhenwu_m890
     topology:
@@ -135,6 +147,15 @@ presets:
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
   pd_prefill:
+    pd_router:
+      kind: vllm_router
+      policy: round_robin
+      kv_connector: mooncake
+      extra_args:
+        - --worker-startup-timeout-secs
+        - "7200"
+        - --request-timeout-secs
+        - "3600"
     hardware: zhenwu_m890
     topology:
       kind: pd_disagg

@@ -7008,8 +7008,9 @@ def _make_sail_build_root(tmp_path, pin):
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "tests/ppu/policy").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(
@@ -7638,8 +7639,9 @@ def test_ppu_bisect_probe_in_container(
         tmp_path / "staged-sail"
     )  # no .git: use runner-verified SHA
     ci = sail / "scripts/ci"
-    (sail / "tests/ppu/recipes").mkdir(parents=True)
-    (sail / "tests/ppu/recipes/probe.yaml").write_text("schema: 1\n")
+    (sail / "tests/ppu/policy").mkdir(parents=True)
+    (sail / "recipes/models").mkdir(parents=True)
+    (sail / "recipes/models/probe.yaml").write_text("schema: 1\n")
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_recipe.py", ci)
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
     donor = tmp_path / "donor"
@@ -7695,7 +7697,7 @@ test "$EXPECTED_VLLM_COMMIT" = "$VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"
 test "$EXPECTED_SAIL_COMMIT" = "$PPU_CI_SOURCE_SHA"
 test "$REQUIRE_PR_ARTIFACT:$PPU_CI_DEVICE_COUNT:$PPU_CI_RECIPE_HARDWARE" = false:1:zhenwu_m890
 test "$MODEL_ID:$TIER" = Qwen/Qwen3.8-27B:fast_sanity
-test "$RECIPE_PATH" = tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+test "$RECIPE_PATH" = recipes/models/Qwen/Qwen3.8-27B.yaml
 test "$POLICY_PATH" = tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
 test "$CUDA_VISIBLE_DEVICES:$NVIDIA_VISIBLE_DEVICES" = 3:void
 test "$HF_HOME:$DG_JIT_CACHE_DIR:$DG_CACHE_DIR" = hf:dg:dg
