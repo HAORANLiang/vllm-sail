@@ -113,6 +113,10 @@ presets:
       features:
         spec_decoding: false
     args: []
+    hardware_overrides:
+      zhenwu_m890:
+        env:
+          VLLM_SAIL_SPARSE_MLA_FP8_PREFILL: "1"
   decode_ep:
     select:
       features:

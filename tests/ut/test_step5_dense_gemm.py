@@ -159,6 +159,7 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
         "kimi_k3_attn_res",
         "mla_mqa_query_concat",
         "qsa_select_config",
+        "sparse_mla_fp8_prefill",
         "step5_dsa",
         "step5_dsa_selector",
         "step5_dsa_prefill",
