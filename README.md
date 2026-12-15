@@ -1,4 +1,6 @@
-<h1 align="center">vLLM SAIL</h1>
+<h1 align="center">
+  <img src="docs/assets/logos/vllm-sail-logo-text.svg" alt="vLLM × T-HEAD SAIL" width="680">
+</h1>
 
 <p align="center">
   <strong>LLM inference and serving on T-Head Zhenwu AI accelerators</strong>
