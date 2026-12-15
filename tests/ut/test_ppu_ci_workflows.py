@@ -277,7 +277,10 @@ def test_workflow_runner_policy(path):
         _assert_job_runner_policy(
             job,
             job_id,
-            allow_hosted=(path.name in {"ut.yaml", "build-cpu-ut-image.yaml"}),
+            allow_hosted=(
+                path.name
+                in {"ut.yaml", "build-cpu-ut-image.yaml", "publish-public-wiki.yaml"}
+            ),
         )
 
 
@@ -4584,6 +4587,10 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         "recipes/models/Qwen/Qwen3.8-27B.yaml",
         "tests/e2e/models/test_dummy.py",
         "scripts/ci/ppu_recipe.py",
+        "scripts/ci/ppu_e2e_select.py",
+        "scripts/ci/public_docs.py",
+        "tools/render_env_docs.py",
+        "vllm_sail/envs.py",
     ):
         assert _matches_pr_paths(should_match), should_match
     for should_skip in ("README.md", "vllm_sail/platform.py"):
@@ -4602,7 +4609,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
 
     step = next(s for s in job["steps"] if "ppu_recipe.py diff" in s.get("run", ""))
     assert "ppu_recipe.py validate --all --vllm-parser skip" in step["run"]
-    assert "ppu_recipe.py render-matrix --check" in step["run"]
+    assert '--output "$RUNNER_TEMP/public-docs/resolved-command-diff.md"' in step["run"]
     assert "--only-when-changed" in step["run"]
     assert "--include-signoff-hint" in step["run"]
     assert "$GITHUB_STEP_SUMMARY" in step["run"]
@@ -4658,6 +4665,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": base_sha,
             "GITHUB_STEP_SUMMARY": str(summary_file),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,
@@ -4667,7 +4675,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     assert "::notice title=Model Recipe Sign-off Checklist::" in res.stdout
     assert "Model Recipe Sign-off Reminder" in summary_file.read_text()
 
-    # Positive control: ordinary non-recipe YAML under configs/ passes with empty summary.
+    # Ordinary non-recipe YAML passes with an empty resolved command diff.
     ordinary_base = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=repo, text=True
     ).strip()
@@ -4687,13 +4695,15 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": ordinary_base,
             "GITHUB_STEP_SUMMARY": str(ordinary_summary),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,
         text=True,
     )
     assert ordinary_res.returncode == 0, ordinary_res.stderr
-    assert ordinary_summary.read_text() == ""
+    assert not ordinary_summary.exists()
+    assert (tmp_path / "public-docs/resolved-command-diff.md").read_text() == ""
 
     # Counterexample: stray ppu-serving/v1 YAML copied under configs/ fails the workflow step.
     shutil.copy2(
@@ -4714,6 +4724,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": ordinary_base,
             "GITHUB_STEP_SUMMARY": str(stray_summary),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,

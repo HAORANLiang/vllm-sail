@@ -1637,6 +1637,14 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         ],
         [{"filename": "vllm_sail/patch/README.md", "status": "modified"}],
         [
+            {
+                "filename": ".github/workflows/publish-public-wiki.yaml",
+                "status": "modified",
+            },
+            {"filename": "scripts/ci/public_docs.py", "status": "modified"},
+            {"filename": "tests/ut/test_public_docs.py", "status": "modified"},
+        ],
+        [
             {"filename": "tools/render_env_docs.py", "status": "modified"},
             {
                 "filename": "docs/user_guide/environment_variables.md",

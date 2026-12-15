@@ -2514,17 +2514,10 @@ def test_resolve_recipe_reports_enabled_features() -> None:
     )["enabled_features"] == ["tool_calling", "reasoning"]
 
 
-def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
-    expected = ppu_recipe.render_ci_matrix_markdown()
-    assert ppu_recipe.DEFAULT_MATRIX_DOC.is_file()
-    assert ppu_recipe.DEFAULT_AUTHORING_DOC.is_file()
-    actual = ppu_recipe.DEFAULT_MATRIX_DOC.read_text(encoding="utf-8")
+def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
+    actual = ppu_recipe.render_ci_matrix_markdown()
     authoring = ppu_recipe.DEFAULT_AUTHORING_DOC.read_text(encoding="utf-8")
-    assert actual == expected, (
-        "tests/ppu/README.md is out of date; regenerate with: "
-        "python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md"
-    )
-    assert ppu_recipe._scan_text(actual, context="tests/ppu/README.md") == []
+    assert ppu_recipe._scan_text(actual, context="generated Recipe matrix") == []
     assert (
         ppu_recipe._scan_text(
             authoring, context="tests/ppu/AUTHORING.md", allow_loopback=True
@@ -2570,8 +2563,16 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
 
 
 def test_render_matrix_cli_check_passes_and_detects_drift(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
+    default_target = tmp_path / "recipe-matrix.generated.md"
+    # Preserve the relative link base for the real renderer.
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    monkeypatch.setattr(ppu_recipe, "render_ci_matrix_markdown", lambda: rendered)
+    monkeypatch.setattr(ppu_recipe, "DEFAULT_MATRIX_DOC", default_target)
+    assert ppu_recipe.main(["render-matrix"]) == 0
+    assert capsys.readouterr().out == rendered
+    assert ppu_recipe.main(["render-matrix", "--output", str(default_target)]) == 0
     assert ppu_recipe.main(["render-matrix", "--check"]) == 0
 
     missing = tmp_path / "missing.md"
@@ -7902,15 +7903,14 @@ def test_fast_sanity_pr_default_requires_strict_bool(bad_value: object) -> None:
         ppu_recipe.validate_policy_structure(policy, context="bad_pr_default")
 
 
-def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
+def test_render_matrix_marks_pr_core_and_on_change_policies(monkeypatch) -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
     assert "**PR core** is the default `fast_sanity` selection" in rendered
     assert "**PR on-change** (`pr_default: false`)" in rendered
-    assert ppu_recipe.render_ci_matrix_markdown() == (
-        ROOT / "tests" / "ppu" / "README.md"
-    ).read_text(encoding="utf-8")
+    monkeypatch.setenv("VLLM_SAIL_USE_PLA", "local-value-must-not-be-published")
+    assert ppu_recipe.render_ci_matrix_markdown() == rendered
 
 
 def test_export_recipe_bundle_v1_structure_and_ci_only_filtering(
