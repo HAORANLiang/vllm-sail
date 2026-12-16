@@ -640,6 +640,112 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
         assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
 
 
+@pytest.mark.parametrize(
+    "variant,preset",
+    [
+        ("default", "prefill"),
+        ("default", "decode"),
+        ("mxfp4", "prefill"),
+        ("mxfp4", "decode"),
+        ("w8a8_int8", "prefill_long"),
+        ("w8a8_int8", "decode"),
+    ],
+)
+def test_step5_quantized_presets_match_best_practice(variant, preset) -> None:
+    recipe = RECIPES_DIR / "stepfun-ai/Step-5-Preview.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
+    flags = _flag_values(resolved["flags"])
+    env = resolved["server_env"]
+    int8 = variant == "w8a8_int8"
+    mxfp4 = variant == "mxfp4"
+    mtp = preset == "decode"
+    checkpoint = {
+        "default": "Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+        "mxfp4": "Step-5-Preview-MoE-Quant-W-MXFP4-A-MXFP4",
+        "w8a8_int8": "Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+    }[variant]
+    asset = {
+        "default": "step-5-preview-fp8",
+        "mxfp4": "step-5-preview-mxfp4",
+        "w8a8_int8": "step-5-preview-w8a8-int8",
+    }[variant]
+    assert resolved["hf_model_id"] == f"T-HEAD/{checkpoint}"
+    assert resolved["golden_model_key"] == asset
+    assert resolved["served_name"] == (checkpoint if variant == "default" else asset)
+    assert resolved["hardware"] == ("zhenwu_810e" if int8 else "zhenwu_m890")
+    assert resolved["ppu_count"] == (16 if int8 else 8)
+    assert flags["--tensor-parallel-size"] == "4"
+    assert flags["--pipeline-parallel-size"] == ("1" if preset == "decode" else "2")
+    assert flags["--data-parallel-size"] == (
+        "4" if int8 and preset == "decode" else "2" if int8 or mtp else "1"
+    )
+    assert flags["--data-parallel-backend"] == "mp"
+    assert flags["--distributed-executor-backend"] == "mp"
+    assert flags["--block-size"] == "64"
+    assert flags["--max-model-len"] == "1048576"
+    assert flags["--max-num-seqs"] == "64"
+    assert float(flags["--gpu-memory-utilization"]) == (
+        0.92 if int8 and mtp else 0.94 if int8 else 0.95 if mtp else 0.90
+    )
+    assert flags["--max-num-batched-tokens"] == (
+        "8192" if int8 and mtp else "16384" if int8 else "12288" if mtp else "65536"
+    )
+    assert flags["--reasoning-parser"] == flags["--tool-call-parser"] == "step5"
+    if int8:
+        assert "--sparse-indexer-topk-backend" not in flags
+    else:
+        assert flags["--sparse-indexer-topk-backend"] == "deep_select"
+    for flag in (
+        "--enable-expert-parallel",
+        "--disable-custom-all-reduce",
+        "--async-scheduling",
+        "--enable-auto-tool-choice",
+        "--enable-chunked-prefill",
+    ):
+        assert flag in flags
+    assert ("spec_decoding" in resolved["enabled_features"]) is mtp
+    assert flags.get("--spec-method") == ("mtp" if mtp else None)
+    assert flags.get("--spec-tokens") == ("3" if mtp else None)
+    assert flags.get("--moe-backend") == "deep_gemm_mega_moe"
+    assert env.get("VLLM_SAIL_MEGA_MOE_MMA_TYPE") == (
+        "int8xint8" if int8 else "fp4xfp4" if mxfp4 else None
+    )
+    assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "60000"
+    assert env["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+    assert env["DG_USE_MOE_DYNAMIC_TILE"] == "1"
+    assert env["HGGC_EMBEDDED_COPY_THRESHOLD"] == "0x10000"
+    assert env["VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] == "native"
+    assert env["VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_SCORES"] == "v3"
+    assert env["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_SCORE_DECODE"] == ("v1" if int8 else "v2")
+    if int8:
+        assert env["VLLM_STEP5_INDEXER_FP8_AS_FP16"] == "1"
+        assert env["VLLM_SAIL_STEP5_DSA_SELECTOR_PPU"] == "1"
+        assert env["VLLM_SAIL_STEP5_TP_DENSE_FFN"] == "1"
+        assert env["VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE"] == "0"
+    else:
+        assert env["VLLM_SAIL_USE_DEEPSELECT"] == "1"
+        assert "VLLM_STEP5_INDEXER_FP8_AS_FP16" not in env
+    if mtp:
+        assert json.loads(flags["--compilation-config"]) == {
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "custom_ops": ["+swiglustep_and_mul"],
+        }
+    else:
+        assert "--compilation-config" not in flags
+    assert ("NCCL_MNNVL_ENABLE" in env) is (mxfp4 and preset == "decode")
+    assert ("NCCL_CUMEM_ENABLE" in env) is (mxfp4 and preset == "decode")
+    for flag in (
+        "--speculative-config",
+        "--override-generation-config",
+        "--enable-prefix-caching",
+        "--no-enable-prefix-caching",
+    ):
+        assert flag not in flags
+
+
 def test_minimax_flash_megamoe_recipe() -> None:
     recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml"
     prefill = _flag_values(ppu_recipe.resolve_recipe(recipe, preset="prefill")["flags"])
@@ -1482,6 +1588,18 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         assert golden["chip"] == "810e"
         assert golden["dataset"]["num_expected"] == 1319
         assert golden["serving"]["config_digest"] == row["config_digest"]
+        if row["key"] == "step-5-preview-810e":
+            assert row["preset"] == "prefill"
+            resolved = ppu_recipe.resolve_recipe(
+                ROOT / row["recipe_path"],
+                policy_path=ROOT / row["policy_path"],
+                tier="model_sanity",
+            )
+            flags = _flag_values(resolved["flags"])
+            assert flags["--tensor-parallel-size"] == "16"
+            assert flags["--max-model-len"] == "16384"
+            assert "--spec-method" not in flags
+            assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "3600"}
         ppu_recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
 
     changed = ppu_e2e_select.build_recipe_matrix(
