@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
+    VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
+    VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
@@ -99,6 +101,8 @@ if TYPE_CHECKING:
     VLLM_PPU_DISABLE_MOE_WNA16_CUDA: bool = False
     VLLM_PPU_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_PPU_ENABLE_MOE_MARLIN: bool = False
+    VLLM_PPU_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
+    VLLM_PPU_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_PPU_USE_TRITON_INT8_QUANT: bool = True
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
@@ -314,6 +318,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SAIL_ENABLE_MOE_MARLIN": _bool("VLLM_SAIL_ENABLE_MOE_MARLIN", False),
     "VLLM_SAIL_MEGA_MOE_MMA_TYPE": _choice(
         "VLLM_SAIL_MEGA_MOE_MMA_TYPE", "fp8xfp4", MEGA_MOE_MMA_TYPES
+    ),
+    # M890 shared MLP overlap is limited to single-token decode on TP1.
+    "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP": _bool(
+        "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP", False
+    ),
+    "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS": _positive_int(
+        "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS", 64
     ),
     # -- DSV4.1 mHC ----------------------------------------------------------
     # Disable the PPU Mega mHC kernel so the upstream TileLang mHC path takes

@@ -28,6 +28,7 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "MEGA_MOE_SHARED_EXPERT_OVERLAP": False,
     "SIMULATE_UNIFORM_EXPERTS": False,
     "SIMULATE_ROUND_ROBIN_EXPERTS": False,
     "FUSED_RMSNORM_QUANT": False,
@@ -65,6 +66,7 @@ BOOL_DEFAULTS = {
     "L20_DECODE": False,
 }
 INT_DEFAULTS = {
+    "MEGA_MOE_SHARED_EXPERT_MAX_TOKENS": 64,
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
     "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
 }
