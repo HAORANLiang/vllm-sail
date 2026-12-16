@@ -64,6 +64,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/e2e/perf/baselines/README.md",
         "tests/ppu/AUTHORING.md",
         "tests/ppu/README.md",
+        "tests/upstream_reuse/README.md",
         "tests/ut/test_build_gate.py",
         "tests/ut/test_build_ppu_pipeline.py",
         "tests/ut/test_e2e_ppu_pipeline.py",
@@ -91,7 +92,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/ut/test_pytest_collection.py",
         "tests/ut/test_upgrade_sampling.py",
         "tests/ut/test_upstream_post_merge.py",
-        "tests/ut/test_upstream_reuse_harness.py",
+        "tests/ut/test_ppu_upstream_reuse.py",
         "tools/render_env_docs.py",
         "vllm_sail/patch/README.md",
     }
