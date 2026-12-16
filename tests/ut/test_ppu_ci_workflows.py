@@ -3318,10 +3318,14 @@ def test_nightly_public_summary_exports_safe_image_digest_and_versions(tmp_path)
                 "schema": 1,
                 "install_mode": "prebuilt_image",
                 "runtime_image_digest": digest,
+                "sdk_sha256": "1" * 64,
+                "torch_sha256": "2" * 64,
                 "versions": {
                     "vllm": "0.10.2+sail",
                     "vllm_sail": "0.34.0.dev1",
                     "torch": "2.13.0",
+                    "pla": "2.2.2+eda543",
+                    "acext": "0.4.1",
                 },
             }
         ),
