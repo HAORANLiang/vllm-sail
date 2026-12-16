@@ -64,6 +64,7 @@ EXPECTED_MODULES = {
     "glm5_next",
     "glm5_next_indexer",
     "glm5_next_mtp",
+    "hy_v4_flash",
     "kimi_k25_processor",
     "kimi_k3",
     "kimi_k3_dsa_indexer",

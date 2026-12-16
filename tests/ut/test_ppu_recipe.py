@@ -312,6 +312,88 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     assert report["checked_flag_sets"] >= 20
 
 
+@pytest.mark.parametrize("preset", [None, "prefill", "decode"])
+def test_hy4_flash_recipe_uses_cpu_engram_and_native_dfly(preset: str | None) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, preset=preset, base_env={})
+    flags = _flag_values(resolved["flags"])
+    expected_flags = {
+        "--trust-remote-code",
+        "--tensor-parallel-size",
+        "--gpu-memory-utilization",
+        "--moe-backend",
+        "--limit-mm-per-prompt",
+        "--engram-config",
+        "--enable-auto-tool-choice",
+        "--reasoning-parser",
+        "--tool-call-parser",
+    }
+    if preset != "prefill":
+        expected_flags.add("--speculative-config")
+        assert json.loads(flags["--speculative-config"]) == {
+            "method": "dfly",
+            "num_speculative_tokens": 5,
+        }
+    assert flags.keys() == expected_flags
+    assert flags["--tensor-parallel-size"] == "8"
+    assert flags["--gpu-memory-utilization"] == "0.9"
+    assert flags["--moe-backend"] == "ppu_deep_gemm"
+    assert flags["--reasoning-parser"] == flags["--tool-call-parser"] == "hy_v4"
+    assert json.loads(flags["--engram-config"]) == {"cpu_offload": True}
+    assert json.loads(flags["--limit-mm-per-prompt"]) == {"image": 2, "video": 0}
+    assert resolved["hardware"] == "zhenwu_m890"
+    assert resolved["ppu_count"] == 8
+    assert resolved["precision"] == "fp8"
+    assert resolved["hf_model_id"] == "Tencent-Hunyuan/Hy4-flash-FP8"
+    assert resolved["golden_model_key"] == "hy4_flash_fp8"
+    doc = yaml.safe_load(recipe.read_text())
+    assert doc["ppu"]["assets"] == {
+        "model": "hy4-flash-fp8",
+        "tokenizer": "hy4-flash-fp8",
+    }
+    assert "VLLM_USE_RUST_FRONTEND=1" in doc["notes"]
+    assert resolved["enabled_features"] == (
+        ["tool_calling", "reasoning"]
+        if preset == "prefill"
+        else ["tool_calling", "reasoning", "spec_decoding"]
+    )
+    assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+
+
+@pytest.mark.parametrize("feature", ["tool_calling", "reasoning"])
+def test_hy4_flash_recipe_features_can_be_disabled_independently(feature) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    doc = yaml.safe_load(recipe.read_text())
+    doc["presets"]["feature_contract"] = {
+        "select": {"features": {feature: False}},
+        "args": [],
+    }
+    resolved = ppu_recipe._resolve_recipe_from_doc(
+        doc,
+        recipe_label=str(recipe),
+        preset="feature_contract",
+        base_env={"VLLM_USE_RUST_FRONTEND": "0"},
+    )
+    flags = _flag_values(resolved["flags"])
+    assert ("--enable-auto-tool-choice" in flags) == (feature != "tool_calling")
+    assert ("--tool-call-parser" in flags) == (feature != "tool_calling")
+    assert ("--reasoning-parser" in flags) == (feature != "reasoning")
+    assert feature not in resolved["enabled_features"]
+    assert "--speculative-config" in flags
+
+
+def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
+    recipe = "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml"
+    for tier in ("fast_sanity", "model_sanity"):
+        entries = ppu_e2e_select._recipe_entries("", tier, hardware=None)
+        assert all(entry["recipe_path"] != recipe for entry, _ in entries)
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    catalog = rendered.split(
+        "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
+    )[1]
+    assert "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml" in catalog
+
+
 def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3-flash.yaml"

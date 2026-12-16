@@ -62,6 +62,11 @@
         "test_ids": ["gdn-prefill"]
       },
       {
+        "id": "hy4-flash-python",
+        "paths": ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        "test_ids": ["hy4-flash"]
+      },
+      {
         "id": "kda-python",
         "paths": ["vllm_sail/attention/pla_kda.py", "vllm_sail/patch/enhancement/attention/kda.py"],
         "test_ids": ["kda"]
@@ -132,6 +137,7 @@
     {"id": "fork-quantization", "test": "tests/e2e/test_fork_quantization.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fused_norm_matches_native_then_quantize": ["ppu15"]}},
     {"id": "gdn-decode", "test": "tests/e2e/gdn/test_gdn_pla_decode.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "gdn-prefill", "test": "tests/e2e/gdn/test_gdn_pla_prefill.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.prefill.flashqla", "pla.prefill.flashqla.ops", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "hy4-flash", "test": "tests/e2e/test_hy_v4_flash.py", "boards": ["ppu15"], "requires": ["deep_gemm", "flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kda", "test": "tests/e2e/gdn/test_kda.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode.kda", "pla.prefill.flashkdapro", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "indexer-int8-cache", "test": "tests/e2e/test_indexer_int8_cache.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kimi-mla", "test": "tests/e2e/tier_b/test_kimi_k3.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
