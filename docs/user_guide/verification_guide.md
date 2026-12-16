@@ -230,11 +230,11 @@ PyTorch reference. On PPU, a missing native dispatch registration fails the
 suite rather than skipping it.
 
 Coverage includes all supported head ratios, BF16/FP32 recurrent state and norm
-weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–8,
+weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–16,
 strided rows and state slots, padding and NULL slots, and repeated accepted-token
 rewind with changing request lengths. Every round checks outputs, candidate
-state writes, unused state storage and output-buffer guards. The suite also
-tests numerical boundaries and the layer's post-convolution entry point.
+state writes, unused state storage and output-buffer guards. Layer tests cover
+Triton fallback at width 17 and with `beta_scale=2.0`.
 
 The native-versus-Triton output keeps upstream's relative-L2 limit of `5e-4`;
 pointwise output/state comparisons retain the upstream model-path tolerances
