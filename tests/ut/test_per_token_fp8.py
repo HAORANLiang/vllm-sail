@@ -159,25 +159,36 @@ def test_old_wheels_and_other_platforms_do_not_advertise_native_quant(
     assert ops._row_quant_available() is (ppu and extension and symbol)
 
 
+@pytest.mark.parametrize("rows", [0, 32])
 @pytest.mark.parametrize("limit,width", [(None, 4608), (6.13, 2304)])
 def test_row_quant_allocates_outputs_and_forwards_native_arguments(
-    modules, limit, width
+    modules, rows, limit, width
 ):
     calls = []
     modules(
         "torch",
         compiler=NS(assume_constant_result=lambda fn: fn),
         ops=NS(_ppu_C=NS(row_quant_fp8_out=lambda *args: calls.append(args))),
+        bfloat16="bf16",
         float8_e4m3fn="e4m3",
         float32="fp32",
     )
     ops = _load("vllm_sail/_custom_ops.py")
     ops._ext_state["_C"] = True
-    x = NS(shape=(32, 4608), new_empty=lambda shape, dtype: (shape, dtype))
+    ops._row_quant_available = lambda: True
+    x = NS(
+        shape=(rows, 4608),
+        device=NS(type="cuda"),
+        dtype="bf16",
+        ndim=2,
+        is_contiguous=lambda: True,
+        new_empty=lambda shape, dtype: (shape, dtype),
+    )
+    assert ops.can_row_quant(x, fused=limit is not None)
     upper = object()
     quant, scales = ops.row_quant_fp8(x, upper, swiglu_limit=limit)
-    assert quant == ((32, width), "e4m3")
-    assert scales == ((32, 1), "fp32")
+    assert quant == ((rows, width), "e4m3")
+    assert scales == ((rows, 1), "fp32")
     assert calls == [(x, upper, limit, quant, scales)]
 
 

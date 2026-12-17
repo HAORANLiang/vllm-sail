@@ -5,7 +5,8 @@ pytestmark = [pytest.mark.ppu, pytest.mark.cap89]
 
 
 @pytest.mark.parametrize(
-    "rows,width", [(1, 128), (512, 1280), (2049, 2304), (4096, 5120), (2048, 4096)]
+    "rows,width",
+    [(0, 128), (1, 128), (512, 1280), (2049, 2304), (4096, 5120), (2048, 4096)],
 )
 @pytest.mark.parametrize("fused", [False, True])
 def test_bounded_row_quant_matches_vllm(rows, width, fused):
@@ -23,14 +24,21 @@ def test_bounded_row_quant_matches_vllm(rows, width, fused):
     x = torch.randn(
         rows, width * (2 if fused else 1), dtype=torch.bfloat16, device="cuda"
     )
+    limit = 10.0 if fused else None
+    assert can_row_quant(x, fused=fused)
+    upper = torch.tensor(1.357, dtype=torch.float32, device="cuda")
+    if rows == 0:
+        for bound in (None, upper):
+            quant, scale = row_quant_fp8(x, bound, swiglu_limit=limit)
+            assert quant.shape == (0, width) and quant.dtype == torch.float8_e4m3fn
+            assert scale.shape == (0, 1) and scale.dtype == torch.float32
+        return
     x.mul_(5)
     x[0, 0::8] = -0.0
     if rows > 1:
         x[1].zero_()
+    if rows > 2:
         x[2].fill_(1e-8)
-    limit = 10.0 if fused else None
-    assert can_row_quant(x, fused=fused)
-    upper = torch.tensor(1.357, dtype=torch.float32, device="cuda")
     ref = x
     if fused:
         ref = x.new_empty((rows, width))
@@ -43,7 +51,12 @@ def test_bounded_row_quant_matches_vllm(rows, width, fused):
     assert torch.equal(quant.view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_row_quant_graph_replay():
+@pytest.mark.parametrize(
+    "width,limit,warmup",
+    [(8192, None, False), (4096, None, True), (2304, None, True), (2304, 6.13, True)],
+    ids=["cold-aiu", "aiu", "pipeline", "fused"],
+)
+def test_row_quant_graph_replay(width, limit, warmup):
     import torch
     from vllm.platforms import current_platform
 
@@ -53,17 +66,30 @@ def test_row_quant_graph_replay():
     )
 
     current_platform.import_kernels()
-    x = torch.zeros(2049, 2304, device="cuda", dtype=torch.bfloat16)
-    assert can_row_quant(x)
-    row_quant_fp8(x)
+    # Cross the persistent threshold even when the device SM count changes.
+    rows = 16 * torch.cuda.get_device_properties(0).multi_processor_count + 1
+    fused = limit is not None
+    x = torch.zeros(
+        rows, width * (2 if fused else 1), device="cuda", dtype=torch.bfloat16
+    )
+    assert can_row_quant(x, fused=fused)
+    if not fused and width % 1024 == 0:
+        assert x.data_ptr() % 128 == 0
+    if warmup:
+        row_quant_fp8(x, swiglu_limit=limit)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        q, s = row_quant_fp8(x)
+        q, s = row_quant_fp8(x, swiglu_limit=limit)
     x.normal_()
     graph.replay()
-    expected, scales = row_quant_fp8(x)
+    expected, scales = row_quant_fp8(x, swiglu_limit=limit)
     assert torch.equal(q.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(s, scales)
+    if not fused:
+        # Cross-check the final partial CTA against the independent small batch.
+        small, small_scale = row_quant_fp8(x[-3:])
+        assert torch.equal(q[-3:].view(torch.uint8), small.view(torch.uint8))
+        assert torch.equal(s[-3:], small_scale)
 
 
 def test_row_quant_fullgraph_dispatch():
@@ -130,6 +156,7 @@ def test_fused_sglang_scale_floor():
 
 
 def test_fp8_and_punica_registered_together():
+    import torch
     from vllm.platforms import current_platform
 
     from vllm_sail import _custom_ops as ops
@@ -137,6 +164,15 @@ def test_fp8_and_punica_registered_together():
     current_platform.import_kernels()
     assert ops.ensure_lora_ops_initialized()
     assert ops._row_quant_available()
+    for name in (
+        "top_k_per_row_prefill_bf16",
+        "step5_dsa_selector_v2",
+        "step5_uniform_random",
+        "step5_dsa_native_prefill",
+        "step5_dsa_native_decode",
+        "step5_dsa_fp8_prefill",
+    ):
+        assert hasattr(torch.ops._ppu_C, name), name
 
 
 def test_unbounded_shared_expert_down_projection(monkeypatch, record_property):
