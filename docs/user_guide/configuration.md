@@ -40,8 +40,8 @@ DeepGEMM/PLA/DeepSelect/DeepEP switches and fused quantization flags).
 On Zhenwu M890, `VLLM_SAIL_OPT_PER_TOKEN_FP8=1` enables the native dynamic
 per-token FP8 quantizer, and `VLLM_SAIL_FUSE_SHARED_SILU_FP8=1` enables fused
 clamped SwiGLU and FP8 quantization for supported DeepSeek shared experts.
-Both are opt-in; unsupported inputs retain the existing implementation. See
-[Quantization](environment_variables.md#quantization) for their runtime settings.
+Both are opt-in. Unsupported inputs retain the existing implementation. See
+[Runtime Environment Variables](environment_variables.md) for their settings.
 
 Without a scale upper bound, these kernels follow SGLang's per-token FP8
 rounding: the dense path permits zero scales for zero rows, and fused SwiGLU

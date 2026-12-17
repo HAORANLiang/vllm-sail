@@ -635,7 +635,13 @@ def test_query_wrapper_returns_int8_and_preserves_output_buffers(
             "sparse_attn_indexer_init",
             "model_executor/layers/sparse_attn_indexer",
             "SparseAttnIndexer.__init__",
-        )
+        ),
+        (
+            "models/deepseek_v4",
+            "shared_expert_forward",
+            "models/deepseek_v4/nvidia/model",
+            "DeepseekV4MLP.forward",
+        ),
     ],
 )
 def test_replacements_accept_upstream_keywords(

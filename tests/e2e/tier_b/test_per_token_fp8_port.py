@@ -127,3 +127,106 @@ def test_fused_sglang_scale_floor():
     assert torch.equal(s[:, 0].view(torch.int32), scale.view(torch.int32))
     assert torch.all(q[0].float() == 0)
     assert torch.all(q[1].float() == 448)
+
+
+def test_fp8_and_punica_registered_together():
+    from vllm.platforms import current_platform
+
+    from vllm_sail import _custom_ops as ops
+
+    current_platform.import_kernels()
+    assert ops.ensure_lora_ops_initialized()
+    assert ops._row_quant_available()
+
+
+def test_unbounded_shared_expert_down_projection(monkeypatch, record_property):
+    """Compare the same channelwise DeepGEMM projection with fusion off and on."""
+    from types import SimpleNamespace
+
+    import torch
+
+    import vllm_sail
+
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "1")
+    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "deepgemm")
+    monkeypatch.setenv("VLLM_SAIL_OPT_PER_TOKEN_FP8", "0")
+    monkeypatch.setenv("VLLM_SAIL_FUSE_SHARED_SILU_FP8", "1")
+    vllm_sail.register_out_of_tree()
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.models.deepseek_v4.nvidia.model import DeepseekV4MLP
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_sail.model_executor.kernels.linear.scaled_mm.ppu import (
+        PPUDeepGemmFP8ScaledMMLinearKernel,
+    )
+    from vllm_sail.models.deepseek_v4.quant_config import DeepseekV4FP8Config
+
+    current_platform.import_kernels()
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    config = VllmConfig()
+    config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    config.compilation_config.custom_ops = ["all"]
+    width, hidden = 2304, 512
+    generator = torch.Generator().manual_seed(641)
+    gate_up = torch.randn(32, 2 * width, generator=generator).mul_(4).bfloat16()
+    gate_up[0].zero_()
+    gate_up[1, :width] = 1
+    gate_up[1, width:] *= 1e-10
+    # Adjacent BF16 values on either side of both clamp boundaries.
+    edge = torch.tensor([6.125, 6.15625, -6.125, -6.15625], dtype=torch.bfloat16)
+    gate_up[2, :width] = edge.repeat_interleave(width // 4)
+    gate_up[2, width:] = edge.repeat(width // 4)
+    gate_up = gate_up.cuda()
+    weights = torch.randint(-4, 5, (hidden, width), generator=generator).float()
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+        torch.inference_mode(),
+    ):
+        mlp = DeepseekV4MLP(
+            hidden,
+            width,
+            "silu",
+            swiglu_limit=6.13,
+            quant_config=DeepseekV4FP8Config(fp8_channelwise_layers=["shared_experts"]),
+            is_sequence_parallel=True,
+            prefix="model.layers.0.ffn.shared_experts",
+        )
+        # Inject exact clamp inputs while keeping the real activation and down_proj.
+        monkeypatch.setattr(mlp.gate_up_proj, "forward", lambda x: (x, None))
+        down = mlp.down_proj
+        down.weight.copy_(weights.cuda().to(down.weight.dtype))
+        down.weight_scale.copy_(
+            torch.linspace(0.005, 0.01, hidden, dtype=torch.float32)[:, None]
+        )
+        down.quant_method.process_weights_after_loading(down)
+        assert isinstance(down.scheme.fp8_linear, PPUDeepGemmFP8ScaledMMLinearKernel)
+        assert getattr(down, "input_scale_ub", None) is None
+        fused_inputs = []
+        down.register_forward_pre_hook(
+            lambda _, args: fused_inputs.append(
+                isinstance(args[0], QuantizedActivation)
+            )
+        )
+        monkeypatch.setenv("VLLM_SAIL_FUSE_SHARED_SILU_FP8", "0")
+        reference = mlp(gate_up).float()
+        monkeypatch.setenv("VLLM_SAIL_FUSE_SHARED_SILU_FP8", "1")
+        actual = mlp(gate_up).float()
+
+    assert fused_inputs == [False, True]
+    assert actual.shape == reference.shape == (32, hidden)
+    error = actual - reference
+    # The unfused scale floor can round an entire tiny row to zero.
+    relative = error[2:].norm(dim=1) / reference[2:].norm(dim=1)
+    record_property("max_row_relative_l2", relative.max().item())
+    record_property("max_absolute_error", error.abs().max().item())
+    record_property("near_zero_max_absolute_error", error[1].abs().max().item())
+    assert torch.count_nonzero(reference[0]) == torch.count_nonzero(actual[0]) == 0
+    assert torch.count_nonzero(actual[1]) > 0
+    assert error[1].abs().max().item() <= 1e-8
+    assert relative.max().item() <= 0.05
