@@ -274,8 +274,7 @@ def _engram_lookup_thresholds(device):
         f"{_FACTORY}._engram_lookup_thresholds"
     ]
     sort_rows, inline_tokens = original(device)
-    if current_platform.is_ppu() and "M890" in current_platform.get_device_name(
-        device.index or 0
-    ):
+    # The tensor's visible CUDA ordinal can differ from vLLM's logical ID.
+    if current_platform.is_ppu() and "M890" in torch.cuda.get_device_name(device):
         return sort_rows, 4096
     return sort_rows, inline_tokens
