@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU channelwise Engram storage and factory contracts."""
 
+from collections import namedtuple
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tests.support.modules import load_patch
+from tests.support.source import function
+
+Device = namedtuple("Device", "index")
+ENGRAM_PATCH = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
 
 
 @pytest.mark.parametrize("offload", [False, True])
@@ -80,7 +87,8 @@ def test_engram_channelwise_storage_keeps_real_fp32_scales(modules, offload, use
         peer_embedding._allocate_weights()
 
 
-def test_engram_factory_keeps_offload_and_original_layouts(modules):
+@pytest.fixture
+def patched_engram(modules):
     platform = SimpleNamespace(ppu=True)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -127,15 +135,16 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
         _engram_lookup_thresholds=lambda device: (123, None),
         ParallelEngramEmbedding=type("Embedding", (), {"lookup": lambda *args: None}),
     )
-    path = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
-    patch = load_patch(path)
+    patch = load_patch(ENGRAM_PATCH)
     assert factory.Engram._create_embedding is patch._create_embedding
     assert kernel._engram_lookup_kernel is patch._engram_lookup_kernel
     marker = getattr(patch._create_embedding, patch.PATCH_MARKER)
     assert marker[f"{patch._FACTORY}.Engram._create_embedding"] is original_factory
-    from collections import namedtuple
+    return kernel, platform, calls, original
 
-    Device = namedtuple("Device", "index")
+
+def test_engram_factory_keeps_offload_and_original_layouts(patched_engram):
+    kernel, platform, calls, original = patched_engram
     assert kernel._engram_lookup_thresholds(Device(0)) == (123, 4096)
     assert kernel._engram_lookup_thresholds(Device(None)) == (123, 4096)
     assert kernel._engram_lookup_thresholds(Device(1)) == (123, None)
@@ -146,7 +155,7 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
         head_dim=256,
         primes=[[(4, 6)], [(8, 12)]],
     )
-    embedding = Engram()
+    embedding = kernel.Engram()
     assert embedding._create_embedding(layout, 0) is original
     embedding._create_embedding(layout, 1)
     assert calls == [
@@ -157,7 +166,46 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     assert kernel._engram_lookup_thresholds(Device(0)) == (123, None)
     assert embedding._create_embedding(layout, 1) is original
     with pytest.raises(RuntimeError, match="already patched"):
-        load_patch(path)
+        load_patch(ENGRAM_PATCH)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "tokens, background", [((4095, 4095), True), ((4095, 4096), False)]
+)
+def test_m890_prefetch_uses_dp_max_on_each_rank(
+    upstream_source_root, patched_engram, tokens, background
+):
+    kernel, *_ = patched_engram
+    counts = SimpleNamespace(max=lambda: max(tokens))
+    context = SimpleNamespace(
+        dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=counts)
+    )
+    current = object()
+    cuda = SimpleNamespace(current_stream=lambda: current, stream=nullcontext)
+    prefetch = function(
+        upstream_source_root / "vllm/models/deepseek_v41/common/engram.py",
+        "Engram._start_prefetch",
+        dict(
+            torch=SimpleNamespace(cuda=cuda),
+            is_forward_context_available=lambda: True,
+            get_forward_context=lambda: context,
+            _engram_lookup_thresholds=kernel._engram_lookup_thresholds,
+        ),
+    )
+    for local_tokens in tokens:
+        layer = Mock()
+        hashes = Mock(shape=(local_tokens,), device=Device(0))
+        rows = object()
+        prefetch(layer, hashes, rows)
+        if background:
+            layer.embed_tokens.lookup.assert_called_once_with(
+                hashes, rows, background=True
+            )
+            layer._prefetch_done.record.assert_called_once_with(layer._prefetch_stream)
+        else:
+            layer.embed_tokens.lookup.assert_called_once_with(hashes, rows)
+            layer._prefetch_done.record.assert_called_once_with(current)
 
 
 @pytest.fixture
