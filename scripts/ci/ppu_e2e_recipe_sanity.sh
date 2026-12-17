@@ -397,6 +397,15 @@ python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-pars
 if [[ "${TIER}" == "light_perf" ]]; then
     record_phase light_perf_measurement
     capture_args=()
+    if [[ -n "${PRESET}" ]]; then
+        capture_args+=(--preset "${PRESET}")
+    fi
+    if [[ -n "${PPU_LIGHT_PERF_PRESETS:-}" ]]; then
+        capture_args+=(--presets "${PPU_LIGHT_PERF_PRESETS}")
+    fi
+    if [[ -n "${PPU_LIGHT_PERF_CAPTURE_CASES:-}" ]]; then
+        capture_args+=(--capture-cases "${PPU_LIGHT_PERF_CAPTURE_CASES}")
+    fi
     if [[ -s "${assets_map}" ]]; then
         mv -- "${assets_map}" "${RESULTS_DIR}/checkpoint-assets.json"
         capture_args+=(--assets-map "${RESULTS_DIR}/checkpoint-assets.json")

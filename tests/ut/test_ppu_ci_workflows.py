@@ -2399,9 +2399,13 @@ def test_accuracy_nightly_routes_selected_models(
         light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
     expect_light_perf = (
-        scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
+        full_selection or models.strip() == "light_perf:deepseek-v4.1-flash"
     )
     assert bool(expression(light_perf["if"], context)) == expect_light_perf
+    assert (
+        bool(expression(light_perf["if"], {**context, "inputs.notify": False}))
+        == expect_light_perf
+    )
     assert values.get("light_perf_models", "") == (
         "deepseek-v4.1-flash" if expect_light_perf else ""
     )
@@ -2863,6 +2867,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "image_tag",
         "image_digest",
         "skip_wheel_build",
+        "capture_baseline",
         "notify",
     }
     for name, spec in inputs.items():
@@ -3501,6 +3506,31 @@ def test_recipe_retention_workflow_contracts(recipe_retention_workflows):
             & runtime["env"].keys()
         )
         assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
+
+
+def test_light_perf_skips_host_python_setup_and_publishes_grouped_results():
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    tools = find_step(steps, id="tools")
+    recipe = find_step(steps, id="recipe")
+    publish = find_step(steps, id="publish-light-perf")
+    assert "matrix.model.presets" in recipe["env"]["PPU_LIGHT_PERF_PRESETS"]
+    assert "matrix.model.preset_cases" in publish["env"]["PPU_LIGHT_PERF_PRESET_CASES"]
+    for light in (True, False):
+        context = {
+            "inputs.light_perf": light,
+            "steps.runtime.outcome": "success",
+            "steps.verify-trusted.outcome": "success",
+            "steps.tools.outcome": "skipped",
+            "steps.recipe.outcome": "success",
+            "steps.collect.outcome": "success",
+        }
+        assert bool(expression(tools["if"], context)) != light
+        for step_id in ("collect", "retain", "publish-light-perf"):
+            step = find_step(steps, id=step_id)
+            assert bool(expression(step["if"], context)) == light
+            assert not expression(
+                step["if"], {**context, "steps.verify-trusted.outcome": "failure"}
+            )
 
 
 def test_light_perf_artifact_upload_precedes_failed_verdict():

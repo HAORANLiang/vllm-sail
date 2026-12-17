@@ -121,9 +121,11 @@ PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
 Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set
 `PPU_RECIPE_PUBLIC_ENABLED=true`; there is no fallback when Recipe CI is disabled.
-Leave `models` blank or use `recipe:all` for all runnable policies, or select a
-subset with `recipe:<slug1,slug2>`. The optional `light_perf:deepseek-v4.1-flash`
-lane requires wheels from the same run. See the [Recipe CI matrix](../../tests/ppu/README.md)
+Leave `models` blank or use `recipe:all` for all runnable policies. Full runs
+that build wheels also run the eligible M890 Light Perf policies. Use
+`recipe:<slug1,slug2>` for a Model Sanity subset or
+`light_perf:deepseek-v4.1-flash` for a single performance policy with
+same-run wheels. See the [Recipe CI matrix](../../tests/ppu/README.md)
 for PR and Nightly policy coverage.
 
 The runner administrator must

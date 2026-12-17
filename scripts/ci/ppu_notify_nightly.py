@@ -101,8 +101,19 @@ def light_perf_evidence(root, model, run_id, attempt):
         root / f"ppu-recipe-light_perf-{model}-{run_id}-{attempt}" / "summary.json"
     )
     status = report["status"]
-    if status == "pass" and not report["cases"]:
-        raise ValueError("Missing lightweight performance regression evidence")
+    if status == "pass":
+        presets = report.get("presets", {model: report})
+        if (
+            not isinstance(presets, dict)
+            or not presets
+            or any(
+                not isinstance(row, dict)
+                or row.get("status") != "pass"
+                or not row.get("cases")
+                for row in presets.values()
+            )
+        ):
+            raise ValueError("Missing lightweight performance regression evidence")
     reason = report.get("failure_reason")
     phase = (
         "lightweight performance regression"
