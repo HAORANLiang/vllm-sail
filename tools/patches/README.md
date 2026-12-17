@@ -19,7 +19,8 @@ python -c 'import torch; from flash_mla import fused_norm_rope_attn_rope_cast as
 ```
 
 With fused MegaAttention enabled, vLLM SAIL automatically uses this ABI to write
-prefill results directly into the buffers consumed by WO-A. No new environment
+FP8 prefill results directly into the buffers consumed by WO-A. INT8 projection
+keeps the existing output storage and conversion path. No new environment
 switch is required. Older FlashMLA wheels remain compatible and retain the two
 output copies per prefill chunk, with a one-time informational message.
 
@@ -27,7 +28,9 @@ The native host binding passes the supplied pointers and scale strides to the
 existing kernel. FP8 data must be contiguous; scales may be contiguous FP32
 per-token scales or packed int32 MN-major scales. The latter may be a token slice
 of a larger allocation. Shape, device, dtype, layout and input/output overlap are
-checked before launch. The old allocating entry point remains available.
+checked before launch. When ATen cannot establish disjointness for a strided
+view, the binding rejects shared storage between outputs or with any input.
+The old allocating entry point remains available.
 
 The adapter writes disjoint chunk slices without replacing the outer activation
 object. This preserves decode rows, padding handling and the addresses used by

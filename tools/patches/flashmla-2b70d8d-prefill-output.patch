@@ -33,7 +33,7 @@
 +    const std::optional<at::Tensor>& out_data,
 +    const std::optional<at::Tensor>& out_scale) {
      KU_CHECK_DEVICE(q);
-@@ -345,5 +348,41 @@
+@@ -345,5 +348,48 @@
 
 -    auto out_fp8 = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512},
 -                                q.options().dtype(torch::kFloat8_e4m3fn));
@@ -65,10 +65,17 @@
 +                        out_sf.stride(1) == 32 * out_sf.stride(2),
 +                        "packed out_scale must have non-overlapping MN-major strides");
 +        }
-+        at::assert_no_overlap(out_fp8, out_sf);
++        // A non-dense packed slice can yield TooHard even when it aliases data.
++        const auto check_disjoint = [](const at::Tensor& a, const at::Tensor& b) {
++            const auto status = at::get_overlap_status(a, b);
++            TORCH_CHECK(status == at::MemOverlapStatus::No ||
++                        (status == at::MemOverlapStatus::TooHard && !a.is_alias_of(b)),
++                        "prefill outputs must not overlap each other or inputs");
++        };
++        check_disjoint(out_fp8, out_sf);
 +        const auto check_output_overlap = [&](const at::Tensor& input) {
-+            at::assert_no_overlap(out_fp8, input);
-+            at::assert_no_overlap(out_sf, input);
++            check_disjoint(out_fp8, input);
++            check_disjoint(out_sf, input);
 +            return true;
 +        };
 +        for (const auto& input : {q, kv, indices, token_positions, cos_sin_cache}) {
@@ -78,7 +85,7 @@
 +        _check_optional_tensor(topk_length, check_output_overlap);
 +    }
      auto max_logits = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
-@@ -534 +573,30 @@
+@@ -534 +580,30 @@
  }
 +
 +std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(

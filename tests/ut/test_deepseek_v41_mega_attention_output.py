@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.ut.test_dsv41_fused_attn_gate import gate  # noqa: F401
+from tests.ut.test_dsv41_fused_attn_gate import _config, gate  # noqa: F401
 
 
 class Mode(Enum):
@@ -41,7 +41,8 @@ class Tensor:
 @pytest.fixture
 def decode(gate, modules, monkeypatch):  # noqa: F811
     module = gate.module
-    monkeypatch.setattr(module.torch, "int32", "int32", raising=False)
+    monkeypatch.setattr(module.torch, "uint8", "uint8", raising=False)
+    monkeypatch.setattr(module.torch, "float8_e4m3fn", "float8_e4m3fn", raising=False)
     state = SimpleNamespace(capture=None)
     modules(
         "vllm.compilation.breakable_cudagraph",
@@ -60,11 +61,15 @@ def decode(gate, modules, monkeypatch):  # noqa: F811
         cudagraph_runtime_mode=Mode.NONE,
     )
     modules("vllm.forward_context", get_forward_context=lambda: context)
-    layer = module.PPUDeepseekV4MegaAttnAttention()
+    layer = module.PPUDeepseekV4MegaAttnAttention(_config())
+    layer.wo_a = SimpleNamespace(weight=Tensor(1024, 4096, dtype="bfloat16"))
+    layer.compress_ratio = 2
     layer.padded_heads = 64
     layer.n_wv_group = 8
     layer.compressed_cache_prefix = "compressed"
-    layer.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=Tensor(8, 64, 528))
+    layer.swa_cache_layer = SimpleNamespace(
+        prefix="swa", kv_cache=Tensor(8, 64, 528, dtype="float8_e4m3fn")
+    )
     layer.rotary_emb = SimpleNamespace(cos_sin_cache=Tensor(128, 64))
     layer.scale = 0.125
     layer.attn_sink = Tensor(64)
@@ -129,6 +134,7 @@ def test_decode_hands_kernel_buffers_to_projection(
     d.layer._uses_channelwise_o_proj = per_token
     if not compressed:
         d.layer.compressed_cache_prefix = None
+        d.layer.compress_ratio = 0
     d.result = (
         Tensor(4, 8, 4096),
         Tensor(4, 8, 1 if per_token else 32, dtype="float32" if per_token else "int32"),
@@ -159,6 +165,8 @@ def test_decode_hands_kernel_buffers_to_projection(
         "padded",
         "idle",
         "warmup",
+        "int8",
+        "direct_int_kv",
     ],
 )
 def test_in_place_contract_is_preserved(decode, case):
@@ -177,6 +185,10 @@ def test_in_place_contract_is_preserved(decode, case):
         d.swa.num_decode_tokens = 0
     if case == "warmup":
         d.context.attn_metadata = None
+    if case == "int8":
+        d.layer.wo_a.weight.dtype = "int8"
+    if case == "direct_int_kv":
+        d.layer._direct_int_kv = True
     data, scale = d.output.data, d.output.scale
     d.layer.forward_mqa(d.q, None, d.positions, d.output)
     assert d.fallback == [d.output]

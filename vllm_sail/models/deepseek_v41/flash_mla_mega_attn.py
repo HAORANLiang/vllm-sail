@@ -269,15 +269,32 @@ def _mxfp8_kv_view(cache: torch.Tensor) -> torch.Tensor:
     return cache.view(torch.float8_e4m3fn) if cache.dtype == torch.uint8 else cache
 
 
-def _call_fused(entry: str, **kwargs):
+def _call_fused(
+    entry: str, *, prefill_out: QuantizedActivation | None = None, **kwargs
+):
     """Call a fused entry point, naming the wheel requirement on a format error.
+
+    Return None when prefill wrote directly into the caller's FP8 slice.
+    Keep the optional ABI probe at the same lazy boundary as the wheel call.
 
     A pre-PR#59 wheel hard-checks ``num_per_channels == 32`` and reports only
     the failed condition. Re-raise that case with the actionable requirement;
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
     try:
-        return getattr(_fused_api(), entry)(**kwargs)
+        api = _fused_api()
+        if prefill_out is not None:
+            if getattr(api, "PREFILL_OUTPUT_ABI", None) == 1:
+                api.prefill(
+                    **kwargs, out_data=prefill_out.data, out_scale=prefill_out.scale
+                )
+                return None
+            logger.info_once(
+                "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
+                "prefill retains output copies. Install a FlashMLA wheel with "
+                "caller-owned prefill output support to remove them."
+            )
+        return getattr(api, entry)(**kwargs)
     except RuntimeError as exc:
         if kwargs.get("num_per_channels", 0) < 0 and "num_per_channels" in str(exc):
             raise RuntimeError(
@@ -1430,16 +1447,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             has_compressed=not swa_only,
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
-        writes_output = (
-            not self._use_int8_wo_a()
-            and getattr(_fused_api(), "PREFILL_OUTPUT_ABI", None) == 1
-        )
-        if not writes_output and not self._use_int8_wo_a():
-            logger.info_once(
-                "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
-                "prefill retains output copies. Install a FlashMLA wheel with "
-                "caller-owned prefill output support to remove them."
-            )
+        # The caller-owned ABI only supports FP8. INT8 still needs _store_attn_output.
+        use_int8 = self._use_int8_wo_a()
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
         for chunk_start, chunk_end, chunk_n, chunk_m in chunk_plan:
@@ -1498,8 +1507,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 top_k,
                 self.swa_cache_layer.kv_cache.shape[-1],
             )
-            out_data, out_sf, _max_logits, _lse = _call_fused(
+            result = _call_fused(
                 "prefill",
+                prefill_out=None if use_int8 else chunk_out,
                 enable_q_norm=False,
                 rms_norm_eps=0.0,
                 token_positions=positions_int32[qs:qe],
@@ -1515,15 +1525,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 d_v=_HEAD_DIM_V,
                 attn_sink=self.attn_sink,
                 topk_length=combined_lens,
-                **(
-                    {"out_data": chunk_out.data, "out_scale": chunk_out.scale}
-                    if writes_output
-                    else {}
-                ),
             )
             # The output ABI writes the original allocation, not a rebound
             # _token_slice wrapper. Every chunk owns a disjoint row range;
             # mixed decode rows and DP padding are left to forward_mqa. This
             # also preserves the addresses captured by a later graph segment.
-            if not writes_output:
+            if result is not None:
+                out_data, out_sf, _max_logits, _lse = result
                 self._store_attn_output(chunk_out, out_data, out_sf)

@@ -19,6 +19,9 @@ def _case(tokens, per_token):
     device = "cuda"
     layer = PPUDeepseekV4MegaAttnAttention.__new__(PPUDeepseekV4MegaAttnAttention)
     torch.nn.Module.__init__(layer)
+    layer.compress_ratio = 0
+    layer._direct_int_kv = False
+    layer._nvfp4_kv = False
     layer._uses_channelwise_o_proj = per_token
     layer._einsum_recipe = (1, 1, 32)
     layer._o_proj_block_size = (1, 32)

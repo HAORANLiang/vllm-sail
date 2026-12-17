@@ -5,12 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.ut.test_dsv41_fused_attn_gate import gate  # noqa: F401
+from tests.ut.test_dsv41_fused_attn_gate import _config, gate  # noqa: F401
 
 
 class Buffer:
-    def __init__(self, shape, *, owner=None, offset=0):
+    def __init__(self, shape, dtype=None, *, owner=None, offset=0):
         self.shape = shape
+        self.dtype = dtype
         self.owner = self if owner is None else owner
         self.offset = offset
         self.copies = []
@@ -20,6 +21,7 @@ class Buffer:
         start, stop, _ = first.indices(self.shape[0])
         return Buffer(
             (stop - start, *self.shape[1:]),
+            self.dtype,
             owner=self.owner,
             offset=self.offset + start,
         )
@@ -38,23 +40,23 @@ class Buffer:
         self.owner.copies.append((self.offset, self.shape[0]))
 
 
-@pytest.mark.parametrize("abi", [None, 1])
+@pytest.mark.parametrize("path", ["legacy", "direct", "int8", "mocked"])
 @pytest.mark.parametrize("chunks", [1, 2])
 @pytest.mark.parametrize("mixed_padding", [False, True])
 @pytest.mark.parametrize("per_token", [False, True])
 def test_prefill_uses_final_slices(
     gate,  # noqa: F811
     monkeypatch,
-    abi,
+    path,
     chunks,
     mixed_padding,
     per_token,
 ):
     m = gate.module
-    monkeypatch.setattr(m.torch, "int32", "int32", raising=False)
-    monkeypatch.setattr(m.torch, "bfloat16", "bfloat16", raising=False)
-    api = SimpleNamespace(PREFILL_OUTPUT_ABI=abi)
-    monkeypatch.setattr(m, "_fused_api", lambda: api)
+    monkeypatch.setattr(m.torch, "float8_e4m3fn", "float8_e4m3fn", raising=False)
+    int8 = path == "int8"
+    if int8:
+        gate.set_capability(SimpleNamespace(major=8, minor=0))
     workspace = SimpleNamespace(
         get_simultaneous=lambda *specs: tuple(Buffer(shape) for shape, _ in specs)
     )
@@ -66,7 +68,10 @@ def test_prefill_uses_final_slices(
         "_token_slice",
         lambda out, a, b: SimpleNamespace(data=out.data[a:b], scale=out.scale[a:b]),
     )
-    layer = m.PPUDeepseekV4MegaAttnAttention()
+    layer = m.PPUDeepseekV4MegaAttnAttention(_config())
+    layer.wo_a = SimpleNamespace(
+        weight=Buffer((1024, 4096), "int8" if int8 else "bfloat16")
+    )
     layer._uses_channelwise_o_proj = per_token
     layer.compress_ratio = 0
     layer.n_wv_group = 8
@@ -94,27 +99,44 @@ def test_prefill_uses_final_slices(
         block_size=64,
         get_prefill_chunk_plan=lambda **kw: plan,
     )
-    width = 1 if per_token else 32
+    width = 1 if per_token or int8 else 32
+    data_dtype = "int8" if int8 else "float8_e4m3fn"
+    scale_dtype = "float32" if width == 1 else "int32"
     output = SimpleNamespace(
-        data=Buffer((capacity, 8, 4096)), scale=Buffer((capacity, 8, width))
+        data=Buffer((capacity, 8, 4096), data_dtype),
+        scale=Buffer((capacity, 8, width), scale_dtype),
     )
     data, scale = output.data, output.scale
     calls = []
 
-    def fused(entry, **kw):
-        assert entry == "prefill"
+    def prefill(**kw):
         calls.append(kw)
         t = kw["q"].shape[0]
-        if abi == 1:
+        if path == "direct":
             assert kw["out_data"].owner is data
             assert kw["out_scale"].owner is scale
             assert kw["out_data"].shape == (t, 8, 4096)
             assert kw["out_scale"].shape == (t, 8, width)
             return kw["out_data"], kw["out_scale"], None, None
         assert "out_data" not in kw and "out_scale" not in kw
-        return Buffer((t, 8, 4096)), Buffer((t, 8, width)), None, None
+        if int8:
+            assert kw["num_per_channels"] == -4096
+        return (
+            Buffer((t, 8, 4096), data_dtype),
+            Buffer((t, 8, width), scale_dtype),
+            None,
+            None,
+        )
 
-    monkeypatch.setattr(m, "_call_fused", fused)
+    if path == "mocked":
+        # A substituted kernel boundary must not need an installed wheel.
+        monkeypatch.setattr(m, "_fused_api", lambda: pytest.fail("unexpected probe"))
+        monkeypatch.setattr(m, "_call_fused", lambda entry, **kw: prefill(**kw))
+    else:
+        api = SimpleNamespace(prefill=prefill)
+        if path != "legacy":
+            api.PREFILL_OUTPUT_ABI = 1
+        monkeypatch.setattr(m, "_fused_api", lambda: api)
     layer._forward_prefill_mega(
         Buffer((7, 64, 512)), Buffer((7,)), None, swa, output, token_base
     )
@@ -123,7 +145,7 @@ def test_prefill_uses_final_slices(
     expected = (
         [(token_base, 7)] if chunks == 1 else [(token_base, 3), (token_base + 3, 4)]
     )
-    if abi == 1:
+    if path == "direct":
         assert data.copies == scale.copies == []
         for name in ("out_data", "out_scale"):
             assert [(c[name].offset, c[name].shape[0]) for c in calls] == expected
