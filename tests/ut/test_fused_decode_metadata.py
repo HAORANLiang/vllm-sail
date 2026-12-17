@@ -231,6 +231,24 @@ def test_tensor_views_include_offset_and_layout_without_device_reads():
     assert tensor_key(a) != tensor_key(c)
 
 
+def test_decode_comparison_detects_packed_low_byte_and_fp8_signed_zero():
+    torch = pytest.importorskip("torch")
+    from tests.e2e.kernels._reference import assert_fused_decode_outputs_equal
+
+    data = torch.tensor([0], dtype=torch.uint8).view(torch.float8_e4m3fn)
+    negative_zero = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.tensor([0x7F7F7F7E], dtype=torch.int32)
+    changed = torch.tensor([0x7F7F7F7F], dtype=torch.int32)
+    assert torch.equal(scale.float(), changed.float())
+    lse = torch.tensor([float("nan")])
+    expected = (data, scale, lse)
+    assert_fused_decode_outputs_equal(expected, expected)
+    with pytest.raises(AssertionError):
+        assert_fused_decode_outputs_equal((data, changed, lse), expected)
+    with pytest.raises(AssertionError):
+        assert_fused_decode_outputs_equal((negative_zero, scale, lse), expected)
+
+
 def test_cache_switch_alias_and_precedence(monkeypatch):
     for name in (
         "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE",

@@ -1679,47 +1679,14 @@ def test_call_fused_reraises_unrelated_errors_unchanged(gate) -> None:
         gate.module._call_fused("decode")
 
 
-@pytest.mark.parametrize(
-    "entry,enabled", [("decode", True), ("decode", False), ("prefill", True)]
-)
-def test_metadata_switch_routes_only_fused_decode(gate, entry, enabled):
-    from vllm_sail.models.deepseek_v41 import fused_decode_metadata
-
-    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", str(int(enabled)))
-    gate.monkeypatch.setattr(
-        gate.module, "__package__", "vllm_sail.models.deepseek_v41"
-    )
-    calls = []
+@pytest.mark.parametrize("entry", ["prefill", "decode"])
+def test_prefill_and_integer_kv_keep_original_dispatch(gate, entry):
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", "1")
     api = SimpleNamespace(DECODE_METADATA_ABI=1)
-    setattr(api, entry, lambda **kw: calls.append(("original", kw)))
+    setattr(api, entry, lambda **kw: kw)
     gate.monkeypatch.setattr(gate.module, "_API", api)
-    gate.monkeypatch.setattr(
-        fused_decode_metadata,
-        "decode_with_cached_metadata",
-        lambda *args, **kw: calls.append(("cached", kw)),
-    )
-    gate.module._call_fused(entry, metadata_context=(object(), 1, None), q="q")
-    assert calls == [
-        ("cached" if entry == "decode" and enabled else "original", {"q": "q"})
-    ]
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_fp4_direct_bypasses_schedule_cache_only_when_enabled(gate, enabled):
-    from tests.ut.test_fused_decode_metadata import API, fp4_kwargs
-
-    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", str(int(enabled)))
-    gate.monkeypatch.setattr(
-        gate.module, "__package__", "vllm_sail.models.deepseek_v41"
-    )
-    api = API()
-    api.direct = True
-    api.metadata_context = lambda q: pytest.fail(
-        "direct must not fetch metadata context"
-    )
-    gate.monkeypatch.setattr(gate.module, "_API", api)
-    gate.module._call_fused("decode", **fp4_kwargs())
-    assert bool(api.seen[0].get("return_metadata")) is enabled
+    kwargs = dict(num_per_channels=-4096, extra_k_cache=object())
+    assert gate.module._call_fused(entry, **kwargs) == kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -2647,6 +2614,80 @@ def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, act
         assert len(calls) == 1
         assert calls[0][1]["extra_k_cache"] is extra
         assert calls[0][1]["k_cache"].dtype == "float8_e4m3fn"
+
+
+@pytest.mark.parametrize("path", ["disabled", "legacy", "direct", "cached", "swa"])
+def test_only_cached_decode_builds_source_key(packed_case, modules, monkeypatch, path):
+    from tests.ut.test_fused_decode_metadata import API, context
+
+    case = packed_case
+    layer = case.layer
+    api, ctx = API(), context()
+    cached = path in ("cached", "swa")
+    api.direct = path == "direct"
+    if path == "legacy":
+        api.DECODE_METADATA_ABI = None
+    monkeypatch.setattr(case.module, "_API", api)
+    monkeypatch.setattr(case.module, "__package__", "vllm_sail.models.deepseek_v41")
+    monkeypatch.setenv(
+        "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", str(int(path != "disabled"))
+    )
+    monkeypatch.setenv(
+        "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", str(int(path in ("direct", "swa")))
+    )
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
+
+    def unexpected(*args):
+        pytest.fail(f"{path} decode must not access schedule inputs")
+
+    if cached:
+        modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    else:
+        modules("vllm.forward_context", get_forward_context=unexpected)
+        layer._decode_metadata_source_key = unexpected
+        api.metadata_context = unexpected
+
+    q = _PackedTensor((40, 64, 512), "bfloat16")
+    positions = _PackedTensor((40,), "int32")
+    ids = _PackedTensor((40, 512), "int32")
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
+    layer._use_int8_wo_a = lambda: False
+    layer._nvfp4_kv = True
+    layer.compressed_bytes_per_token = 288
+    layer.compress_ratio = 2
+    layer.index_source_layer_id = layer.kv_source_layer_id = 2
+    layer.topk_indices_buffer = ids
+    layer._decode_compressed_kv_and_topk = lambda *a: (
+        _PackedTensor((8, 64, 1, 288)),
+        ids,
+        positions,
+    )
+    layer._store_attn_output = lambda *a: None
+    swa = SimpleNamespace(
+        decode_swa_indices=_PackedTensor((40, 128), "int32"),
+        decode_swa_lens=positions,
+        token_to_req_indices=positions,
+        is_valid_token=_PackedTensor((40,), "bool"),
+        num_decodes=40,
+    )
+    flash = SimpleNamespace(block_table=ids, block_size=64)
+    if path == "swa":
+        layer.compress_ratio = 0
+        layer._decode_compressed_kv_and_topk = lambda *a: (None, None, None)
+        flash = None
+    layer._forward_decode_mega(q, positions, flash, swa, object())
+    assert len(api.seen) == 1
+    assert ("return_metadata" in api.seen[0]) == (cached or api.direct)
+    assert ("metadata" in api.seen[0]) == cached
+    assert bool(ctx.additional_kwargs) == cached
+    if cached:
+        cache = ctx.additional_kwargs["sail_fused_decode_metadata"]
+        (key,) = cache.entries
+        if path == "swa":
+            assert key[-1] is None
+        else:
+            assert key[-1][:2] == (2, 2)
+            assert key[-1][-2:] == (32, 40)
 
 
 @pytest.mark.parametrize("heads", [32, 64])

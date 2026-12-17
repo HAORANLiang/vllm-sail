@@ -30,8 +30,8 @@ def padded_cache(cache, block_size):
     result = backing.as_strided(
         (blocks, block_size, 1, width), (stride, width, width, 1)
     )
-    result.copy_(cache.reshape(blocks, block_size, 1, width))
-    return result
+    result.copy_(cache.view(torch.uint8).reshape(blocks, block_size, 1, width))
+    return result.view(cache.dtype)
 
 
 @pytest.mark.parametrize("rows", [39, 128, 512])

@@ -10,6 +10,9 @@ flash_mla = pytest.importorskip("flash_mla")
 api = flash_mla.fused_norm_rope_attn_rope_cast
 pytestmark = [pytest.mark.ppu]
 
+from tests.e2e.kernels._reference import (  # noqa: E402
+    assert_fused_decode_outputs_equal as assert_outputs_equal,
+)
 from vllm_sail.models.deepseek_v41.fused_decode_metadata import (  # noqa: E402
     decode_with_cached_metadata,
 )
@@ -60,7 +63,7 @@ def make_inputs(rows=128, heads=64, extra_bytes=528, per_token=True):
         round_sf=not per_token,
         use_packed_ue8m0=not per_token,
         q=torch.randn((rows, heads, 512), device=device, dtype=torch.bfloat16),
-        k_cache=cache(528),
+        k_cache=cache(528).view(torch.float8_e4m3fn),
         indices_in_kvcache=indices,
         sm_scale=512**-0.5,
         d_v=512,
@@ -72,13 +75,6 @@ def make_inputs(rows=128, heads=64, extra_bytes=528, per_token=True):
         else torch.randint(0, 2048, (rows, 512), device=device, dtype=torch.int32),
         extra_topk_length=None if not extra_bytes else (positions * 31 % 540 - 5),
     )
-
-
-def assert_outputs_equal(actual, expected):
-    for got, want in zip(actual, expected, strict=True):
-        torch.testing.assert_close(
-            got.float(), want.float(), rtol=0, atol=0, equal_nan=True
-        )
 
 
 @pytest.mark.parametrize(
