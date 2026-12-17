@@ -281,6 +281,8 @@ def _call_fused(
     the failed condition. Re-raise that case with the actionable requirement;
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
+    if prefill_out is not None and entry != "prefill":
+        raise ValueError("prefill_out is only valid for the prefill entry")
     try:
         api = _fused_api()
         if prefill_out is not None:
@@ -725,14 +727,18 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
         context = get_forward_context()
         metadata = context.attn_metadata
-        if current_platform.is_ppu() and isinstance(metadata, dict):
+        # Capture may run with warmup metadata and replay with a full decode.
+        if (
+            current_platform.is_ppu()
+            and self._can_rebind_decode_output(context, output)
+            and isinstance(metadata, dict)
+        ):
             swa = metadata.get(self.swa_cache_layer.prefix)
             if (
                 swa is not None
                 and swa.num_prefill_tokens == 0
                 and swa.num_decode_tokens > 0
                 and swa.num_decode_tokens == q.shape[0] == output.data.shape[0]
-                and self._can_rebind_decode_output(context)
                 # INT8 may need packed scale conversion or FP8 requantization.
                 and not self._direct_int_kv
                 and not self._use_int8_wo_a()
@@ -764,17 +770,22 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 output.scale[num_tokens:].zero_()
 
     @staticmethod
-    def _can_rebind_decode_output(context) -> bool:
+    def _can_rebind_decode_output(context, output: QuantizedActivation) -> bool:
         from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
         from vllm.config import CUDAGraphMode
 
-        # An eager segment in a partial graph is replayed without rerunning
-        # the Python _o_proj caller. Rebinding here would leave that captured
-        # consumer reading the old buffers. Also reject a breakable capture
-        # with mode NONE (used by direct capture clients).
         mode = context.cudagraph_runtime_mode
-        return mode == CUDAGraphMode.FULL or (
-            mode == CUDAGraphMode.NONE and BreakableCUDAGraphCapture.current() is None
+        if (
+            mode != CUDAGraphMode.FULL
+            and BreakableCUDAGraphCapture.current() is not None
+        ):
+            # eager_break_during_capture reuses the same weak_ref() tensors
+            # on replay, when current() is clear and mode can be NONE. Mark
+            # only that non-owning tensor so _o_proj keeps its static inputs.
+            output.data._sail_graph_output = True
+            return False
+        return mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL) and not getattr(
+            output.data, "_sail_graph_output", False
         )
 
     def __init__(self, *args, **kwargs) -> None:

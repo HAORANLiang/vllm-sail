@@ -129,7 +129,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     cls = module.PPUDeepseekV4MegaAttnAttention
     attn = cls.__new__(cls)
     # Exercise the caller-owned path (also used by partial graph replay).
-    attn._can_rebind_decode_output = lambda context: False
+    attn._can_rebind_decode_output = lambda context, output: False
     attn.swa_cache_layer = SimpleNamespace(prefix="layer.swa")
     output = QuantizedOutput([float("nan")] * capacity, [float("nan")] * capacity)
     q, kv, positions = SimpleNamespace(shape=(capacity, 64)), object(), object()

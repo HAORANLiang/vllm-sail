@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Buffer ownership at the PPU MegaAttention -> WO-A boundary (CPU only)."""
 
+from copy import copy
 from enum import Enum, auto
 from types import SimpleNamespace
 
@@ -198,6 +199,40 @@ def test_in_place_contract_is_preserved(decode, case):
     if case != "warmup":
         active = d.swa.num_decode_tokens + d.swa.num_prefill_tokens
         assert data.zeros == scale.zeros == [active]
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+def test_direct_capture_replays_into_static_buffers(decode, monkeypatch, warmup):
+    d = decode
+    # weak_ref() creates new tensor objects sharing the caller's storage.
+    # The eager closure keeps these same objects for capture and every replay.
+    data, scale = d.output.data, d.output.scale
+    weak_out = SimpleNamespace(data=copy(data), scale=copy(scale))
+
+    def upstream(self, q, kv, positions, output):
+        if d.context.attn_metadata is not None:
+            self._forward_decode_mega(q, positions, None, d.swa, output)
+
+    monkeypatch.setattr(d.module.DeepseekV4MegaAttnAttention, "forward_mqa", upstream)
+    metadata = d.context.attn_metadata
+    if warmup:
+        d.context.attn_metadata = None
+    d.capture = object()
+    d.layer.forward_mqa(d.q, None, d.positions, weak_out)
+    if not warmup:
+        assert (data.copies[-1], scale.copies[-1]) == d.result
+
+    d.capture = None
+    d.context.attn_metadata = metadata
+    for _ in range(2):
+        d.result = Tensor(4, 8, 4096), Tensor(4, 8, 1, dtype="float32")
+        d.layer.forward_mqa(d.q, None, d.positions, weak_out)
+        assert data.copies[-1:] == [d.result[0]]
+        assert scale.copies[-1:] == [d.result[1]]
+
+    # An unrelated eager call on the same layer can still rebind.
+    d.layer.forward_mqa(d.q, None, d.positions, d.output)
+    assert (d.output.data, d.output.scale) == d.result
 
 
 def test_decode_segment_copies_into_callers_buffers(decode):

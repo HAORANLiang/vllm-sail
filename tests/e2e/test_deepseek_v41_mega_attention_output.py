@@ -106,6 +106,7 @@ def test_decode_output_eager_and_full_graph(
     layer, q, positions, swa = _case(tokens, per_token)
     context = SimpleNamespace(
         attn_metadata={"swa": swa},
+        additional_kwargs={},
         cudagraph_runtime_mode=getattr(CUDAGraphMode, runtime_mode),
     )
     with override_forward_context(context):
@@ -133,19 +134,23 @@ def test_decode_output_eager_and_full_graph(
             previous = actual[1].clone()
 
 
-def test_partial_graph_keeps_caller_owned_buffers(monkeypatch):
+@pytest.mark.parametrize("runtime_mode", ["NONE", "PIECEWISE"])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_partial_graph_keeps_caller_owned_buffers(monkeypatch, runtime_mode, per_token):
     import torch
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import override_forward_context
 
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
-    layer, q, positions, swa = _case(4, True)
+    layer, q, positions, swa = _case(4, per_token)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        attn_metadata={"swa": swa},
+        additional_kwargs={},
+        cudagraph_runtime_mode=getattr(CUDAGraphMode, runtime_mode),
     )
     with override_forward_context(context):
-        _step(layer, q, positions, swa, copy=False)
+        previous = _step(layer, q, positions, swa, copy=False)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -153,12 +158,21 @@ def test_partial_graph_keeps_caller_owned_buffers(monkeypatch):
             with graph:
                 actual = _step(layer, q, positions, swa, copy=False)
         torch.cuda.current_stream().wait_stream(stream)
+        assert graph.num_eager_breaks == 1
+        assert BreakableCUDAGraphCapture.current() is None
         pointers = actual[0].data.data_ptr(), actual[0].scale.data_ptr()
         for _ in range(3):
             q.normal_()
             graph.replay()
-            _assert_equal(actual, _step(layer, q, positions, swa, copy=True))
+            expected = _step(layer, q, positions, swa, copy=True)
+            _assert_equal(actual, expected)
             assert (actual[0].data.data_ptr(), actual[0].scale.data_ptr()) == pointers
+            assert not torch.equal(
+                actual[0].data.view(torch.uint8), previous[0].data.view(torch.uint8)
+            )
+            assert not torch.equal(actual[0].scale, previous[0].scale)
+            assert not torch.equal(actual[1], previous[1])
+            previous = expected
 
 
 def test_decode_removes_80_output_copies(monkeypatch):
@@ -169,7 +183,9 @@ def test_decode_removes_80_output_copies(monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
     layer, q, positions, swa = _case(512, True)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        attn_metadata={"swa": swa},
+        additional_kwargs={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     counts = []
     with override_forward_context(context):

@@ -40,6 +40,13 @@ class Buffer:
         self.owner.copies.append((self.offset, self.shape[0]))
 
 
+def test_decode_rejects_prefill_output(gate, monkeypatch):  # noqa: F811
+    m = gate.module
+    monkeypatch.setattr(m, "_fused_api", lambda: pytest.fail("unexpected probe"))
+    with pytest.raises(ValueError, match="prefill_out"):
+        m._call_fused("decode", prefill_out=object())
+
+
 @pytest.mark.parametrize("path", ["legacy", "direct", "int8", "mocked"])
 @pytest.mark.parametrize("chunks", [1, 2])
 @pytest.mark.parametrize("mixed_padding", [False, True])

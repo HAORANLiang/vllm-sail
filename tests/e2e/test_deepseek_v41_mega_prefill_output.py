@@ -213,7 +213,9 @@ def test_prefill_chunks_padding_and_graphs(
         monkeypatch, 7, per_token, chunks, mixed_padding
     )
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=getattr(CUDAGraphMode, mode)
+        attn_metadata={"swa": swa},
+        additional_kwargs={},
+        cudagraph_runtime_mode=getattr(CUDAGraphMode, mode),
     )
 
     def reference():
@@ -259,7 +261,9 @@ def test_prefill_removes_80_copies_without_layout_conversion(monkeypatch):
     api = _api()
     layer, q, positions, swa = _prefill_case(monkeypatch, 512, True, 1, False)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        attn_metadata={"swa": swa},
+        additional_kwargs={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     counts = []
     with override_forward_context(context):
@@ -288,7 +292,9 @@ def test_prefill_large_output_shape(monkeypatch, per_token):
     api = _api()
     layer, q, positions, swa = _prefill_case(monkeypatch, 16896, per_token, 2, True)
     context = SimpleNamespace(
-        attn_metadata={"swa": swa}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        attn_metadata={"swa": swa},
+        additional_kwargs={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     with override_forward_context(context):
         actual = _step(layer, q, positions)
