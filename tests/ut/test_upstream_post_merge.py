@@ -42,7 +42,6 @@ from vllm_sail import envs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFIED_PIN = (REPO_ROOT / ".github" / "vllm-main-verified.commit").read_text().strip()
-RELEASE_TAG = (REPO_ROOT / ".github" / "vllm-release-tag.commit").read_text().strip()
 CANARY_WORKFLOW = REPO_ROOT / ".github/workflows/upstream-canary.yaml"
 
 
@@ -4375,7 +4374,26 @@ def test_source_build_triage_reverified_boundary_signature(
 # ---------------------------------------------------------------------------
 
 
+def test_route_cli_rc_baseline_and_file_override(tmp_path, capsys):
+    refs = tmp_path / "ls-remote.txt"
+    refs.write_text(
+        f"{_sha(1)}\trefs/heads/main\n"
+        f"{_sha(2)}\trefs/tags/v0.31.0rc1\n"
+        f"{_sha(3)}\trefs/heads/releases/v0.32.0\n",
+        encoding="utf-8",
+    )
+    # Tags take priority over branches, but the default excludes the 0.31 line.
+    assert _cli_call("route", ls_remote_file=refs) == 0
+    assert json.loads(capsys.readouterr().out)["rc_tag"] == "releases/v0.32.0"
+
+    baseline = tmp_path / "baseline"
+    baseline.write_text("v0.32.0\n", encoding="utf-8")
+    assert _cli_call("route", ls_remote_file=refs, release_tag_file=baseline) == 0
+    assert json.loads(capsys.readouterr().out)["selected_gear"] == "probe"
+
+
 def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
+    baseline = "v0.31.0"
     sha_main = _sha(980)
     sha_exp = _sha(981)
     sha_patch_br = _sha(982)
@@ -4407,7 +4425,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
         "releases/v0.35.0": sha_v035_br,
     }
 
-    # 2. Real upstream v0.34.0 snapshot (final v0.34.0 tag already exists, RELEASE_TAG == v0.31.0):
+    # 2. Real upstream v0.34.0 snapshot (final v0.34.0 tag already exists):
     #    neither releases/v0.34.0 nor historical v0.34.0rc* may trigger rc_qualify!
     v034_only = {
         "main_sha": sha_main,
@@ -4417,7 +4435,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_auto_v034 = post_merge.route_three_gears(
         ls_remote_data=v034_only,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_auto_v034["selected_gear"] == "probe"
@@ -4427,7 +4445,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_rc_v034 = post_merge.route_three_gears(
         ls_remote_data=v034_only,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="rc_qualify",
     )
     assert d_rc_v034["selected_gear"] == "rc_qualify"
@@ -4455,7 +4473,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
         post_merge.select_newest_rc_target(
             v034_post_ga["tags"],
             v034_post_ga["release_branches"],
-            release_baseline_tag=RELEASE_TAG,
+            release_baseline_tag=baseline,
         )
         is None
     )
@@ -4464,7 +4482,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_active_v035 = post_merge.route_three_gears(
         ls_remote_data=parsed,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_active_v035["selected_gear"] == "rc_qualify"
@@ -4483,7 +4501,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_closed_v035 = post_merge.route_three_gears(
         ls_remote_data=closed_v035,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_closed_v035["selected_gear"] == "probe"

@@ -56,7 +56,7 @@ Key behaviors of `collect_release_context.py`:
 - Fetches full PR metadata and bodies via GraphQL, parses `Does this PR introduce any user-facing change?` and `How was this patch tested?`, and classifies PRs by both GitHub labels and title prefixes (`[Feature]`, `[Bugfix]`, `[CI]`, `[Build]`, `[Doc]`, etc.).
 - Automatically follows 1-hop references in backport/sync PRs (`#NNN` / `PR#NNN`) to retrieve original main-branch PR context and authors.
 - Extracts deterministic git diffs for:
-  - `.github/vllm-main-verified.commit` and `.github/vllm-release-tag.commit`
+  - `.github/vllm-main-verified.commit` (verified upstream SHA for each SAIL tag)
   - `vllm_sail/envs.py` (added, removed, and default-changed runtime variables)
   - `requirements/ppu.txt`
   - `recipes/models/`, `tests/ppu/policy/`, `tests/e2e/models/_golden/`, and legacy sanity/Nightly JSON inputs
