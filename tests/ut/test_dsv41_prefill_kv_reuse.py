@@ -15,8 +15,9 @@ gate = gate_tests.gate
 class Tensor:
     """Small strided-view double; writes through a slice affect its parent."""
 
-    def __init__(self, shape, storage=None, offsets=None):
+    def __init__(self, shape, storage=None, offsets=None, dtype=None):
         self.shape = tuple(shape)
+        self.dtype = dtype
         self.storage = [None] * prod(shape) if storage is None else storage
         self.offsets = list(range(prod(shape))) if offsets is None else offsets
 
@@ -31,14 +32,14 @@ class Tensor:
             self.offsets[sum(i * s for i, s in zip(index, strides, strict=False))]
             for index in product(*axes)
         ]
-        return Tensor(shape, self.storage, offsets)
+        return Tensor(shape, self.storage, offsets, self.dtype)
 
     def view(self, *shape):
         shape = tuple(
             len(self.offsets) // -prod(shape) if n == -1 else n for n in shape
         )
         assert prod(shape) == len(self.offsets)
-        return Tensor(shape, self.storage, self.offsets)
+        return Tensor(shape, self.storage, self.offsets, self.dtype)
 
     def unsqueeze(self, dim):
         return self.view(*self.shape[:dim], 1, *self.shape[dim:])
@@ -94,8 +95,9 @@ class Workspace:
 @pytest.fixture
 def prefill(gate, modules, monkeypatch):
     mod = gate.module
-    monkeypatch.setattr(mod.torch, "int32", "int32", raising=False)
-    monkeypatch.setattr(mod.torch, "bfloat16", "bf16", raising=False)
+    monkeypatch.setattr(mod.torch, "float8_e4m3fn", "fp8", raising=False)
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
+    gate.set_capability(NS(major=8, minor=0))
     state = NS(context=NS(additional_kwargs={}), gathers=[], inputs=[], topks=[])
     modules("vllm.forward_context", get_forward_context=lambda: state.context)
     state.workspace = Workspace()
@@ -116,16 +118,23 @@ def prefill(gate, modules, monkeypatch):
         out[1].fill_(1)
         return out
 
-    def fused(kind, **kwargs):
-        assert kind == "prefill"
+    def fused(**kwargs):
         state.inputs.append((kwargs["kv"].values(), kwargs["indices"].values()))
-        result = Tensor((kwargs["q"].shape[0],))
-        result.fill_(0)
-        return result, result, None, None
+        assert kwargs["num_per_channels"] == (-4096 if state.int8 else 32)
+        data, scale = buffers(kwargs["q"].shape[0])
+        data.fill_(kwargs["kv"].values()[0])
+        scale.fill_(1)
+        return data, scale, None, None
+
+    def buffers(rows):
+        return (
+            Tensor((rows,), dtype="int8" if state.int8 else "fp8"),
+            Tensor((rows,), dtype="float32" if state.int8 else "int32"),
+        )
 
     monkeypatch.setattr(mod, "dequantize_and_gather_k_cache", gather)
     monkeypatch.setattr(mod, "combine_topk_swa_indices", combine)
-    monkeypatch.setattr(mod, "_call_fused", fused)
+    monkeypatch.setattr(mod, "_fused_api", lambda: NS(prefill=fused))
     monkeypatch.setattr(
         mod,
         "_token_slice",
@@ -149,13 +158,25 @@ def prefill(gate, modules, monkeypatch):
         get_prefill_chunk_plan=lambda **kwargs: state.plan,
     )
 
-    def run(*, source=False, prefix="model.layers.2.attn", ratio=1, swa=20, topk=0):
+    def run(
+        *,
+        source=False,
+        always_gathers=None,
+        prefix="model.layers.2.attn",
+        ratio=1,
+        swa=20,
+        topk=0,
+        int8=False,
+    ):
         metadata = state.metadata
         rows = metadata.num_prefill_tokens
         decode = metadata.num_decode_tokens
         indices = Tensor((rows + decode, 2))
         indices.fill_(topk)
-        layer = NS(
+        state.int8 = int8
+        layer = object.__new__(mod.PPUDeepseekV4MegaAttnAttention)
+        vars(layer).update(
+            wo_a=NS(weight=NS(dtype="int8" if int8 else "fp8")),
             compress_ratio=ratio,
             is_kv_source=source,
             compressed_cache_prefix=prefix,
@@ -171,15 +192,18 @@ def prefill(gate, modules, monkeypatch):
             attn_sink=object(),
             _uses_channelwise_o_proj=False,
         )
-        mod.PPUDeepseekV4MegaAttnAttention._forward_prefill_mega(
-            layer,
+        if always_gathers is not None:
+            layer.always_gathers_compressed_kv = always_gathers
+        data, scale = buffers(rows + decode)
+        layer._forward_prefill_mega(
             Tensor((rows, 1, 2)),
             Tensor((rows,)),
             state.flash,
             metadata,
-            NS(data=Tensor((rows + decode,)), scale=Tensor((rows + decode,))),
+            NS(data=data, scale=scale),
             decode,
         )
+        return data.values(), scale.values()
 
     state.run = run
     state.compressed = lambda: [g for g in state.gathers if g[0] == "compressed"]
@@ -195,6 +219,18 @@ def test_reuse_keeps_compressed_values_but_refreshes_swa_and_topk(prefill):
     for i, (kv, indices) in enumerate(prefill.inputs):
         assert kv == [10] * 8 + [20 + i] * 4
         assert set(indices) == {i}
+
+
+@pytest.mark.parametrize("int8", [False, True])
+def test_first_pipeline_reader_refreshes_replica_before_reuse(prefill, int8):
+    # No source layer on this rank. The same forward and chunk still have
+    # intact columns from the previous read when the replica is updated.
+    assert prefill.run(always_gathers=True, int8=int8) == ([10, 10], [1, 1])
+    prefill.cache.value = 99
+    assert prefill.run(always_gathers=True, int8=int8) == ([99, 99], [1, 1])
+    assert prefill.run(always_gathers=False, int8=int8, swa=30) == ([99, 99], [1, 1])
+    assert [g[1] for g in prefill.compressed()] == [10, 99]
+    assert prefill.inputs[-1][0] == [99] * 8 + [30] * 4
 
 
 def test_flash_topology_gathers_four_sources_and_all_forty_swa_layers(prefill):

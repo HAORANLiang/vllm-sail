@@ -1437,9 +1437,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
             if not swa_only:
                 assert flashmla_metadata is not None
-                # Sources just inserted this step's KV. Consumers may reuse
-                # intact columns even when they recomputed their own TopK.
-                if self.is_kv_source or not intact:
+                # Sources and the first local reader of a pipeline replica
+                # must refresh new rows. Older vLLM only marks sources.
+                if not intact or getattr(
+                    self, "always_gathers_compressed_kv", self.is_kv_source
+                ):
                     dequantize_and_gather_k_cache(
                         kv_ws[:chunk_size, :chunk_n],
                         self._compressed_kv_cache(),
