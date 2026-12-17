@@ -28,8 +28,8 @@ From the repository root:
 .venv-test/bin/pre-commit run --files path/to/changed_file.py
 ```
 
-CI uses `python -m pytest tests/ut -q` with only `requirements/dev.txt` installed,
-across Python 3.10–3.13. This merge gate must pass without torch, vLLM or a device.
+CPU CI runs on Python 3.12 with only `requirements/dev.txt` installed.
+This merge gate must pass without torch, vLLM or a device.
 Never add imports or test dependencies that break that contract.
 
 `tests/e2e` and `@pytest.mark.ppu` require device verification. Skips are not

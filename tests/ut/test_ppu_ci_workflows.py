@@ -1408,7 +1408,26 @@ def test_cpu_ut_base_image_composite_builds_and_summarizes_meta_tags(tmp_path):
     ]
 
 
-def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
+def test_cpu_coverage_upload_is_tokenless_and_skips_pushes():
+    for name in ("ut-compat.yaml", "ut-main.yaml"):
+        assert not (WORKFLOWS / name).exists()
+
+    jobs = workflow("ut.yaml")["jobs"]
+    assert all("permissions" not in job for job in jobs.values())
+    steps = [step for job in jobs.values() for step in job["steps"]]
+    assert not any(step.get("uses") == "actions/upload-artifact@v4" for step in steps)
+    (upload,) = [
+        step for step in steps if step.get("uses") == "codecov/codecov-action@v5"
+    ]
+    assert "token" not in upload["with"]
+    assert "use_oidc" not in upload["with"]
+    for event in ("pull_request", "workflow_dispatch", "push"):
+        context = {"github.event_name": event}
+        assert expression(upload["if"], context) == (event != "push")
+    assert jobs["cpu-ut-gate"]["if"] == "always()"
+
+
+def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     config = workflow("ut.yaml")
     triggers = config[True]
     assert set(triggers) == {
@@ -1420,19 +1439,19 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     for event in ("pull_request", "push"):
         assert triggers[event] == {"branches": ["main", "master"]}
     assert "secrets" not in triggers["workflow_call"]
+    assert set(triggers["workflow_call"]["inputs"]) == {
+        "pr_head_sha",
+        "pr_number",
+        "pr_head_ref",
+    }
     assert triggers["workflow_call"]["inputs"]["pr_head_sha"]["default"] == ""
     assert config["permissions"] == {"contents": "read"}
     cpu = config["jobs"]["cpu-unit-tests"]
+    assert cpu["name"] == "CPU UT (Python 3.12)"
     assert cpu["runs-on"] == "sail-cluster"
     assert cpu["container"] == {"image": "ghcr.io/vllm-project/vllm-sail/cpu-ut:latest"}
     assert cpu["defaults"] == {"run": {"shell": "bash"}}
-    assert cpu["strategy"]["fail-fast"] is False
-    assert cpu["strategy"]["matrix"]["python-version"] == [
-        "3.10",
-        "3.11",
-        "3.12",
-        "3.13",
-    ]
+    assert "strategy" not in cpu
     assert "secrets" not in cpu
     assert checkouts(cpu) == [
         {
@@ -1448,10 +1467,7 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     )
     assert not any("apt-get" in s.get("run", "") for s in cpu["steps"])
     activate = next(s for s in cpu["steps"] if "venv_bin=" in s.get("run", ""))
-    assert (
-        'venv_bin="/opt/cpu-ut/venv/${{ matrix.python-version }}/bin"'
-        in activate["run"]
-    )
+    assert 'venv_bin="/opt/cpu-ut/venv/3.12/bin"' in activate["run"]
     assert 'test -x "$venv_bin/python"' in activate["run"]
     assert 'printf \'%s\\n\' "$venv_bin" >> "$GITHUB_PATH"' in activate["run"]
     assert "pytest-xdist" in (ROOT / "requirements/dev.txt").read_text().splitlines()
@@ -1472,57 +1488,34 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
         s for s in cpu["steps"] if "importlib.util.find_spec" in s.get("run", "")
     )
     assert 'for tool in ("cmake", "c++", "make"):' in require["run"]
-    assert (
-        "sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))"
-        in require["run"]
-    )
-    assert "${{ matrix.python-version }}" in require["run"]
+    assert "sys.version_info[:2] == (3, 12)" in require["run"]
     assert 'env={"PATH": os.defpath}' in require["run"]
     for package in ("torch", "vllm"):
         assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
-    pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
-    assert len(pytest_steps) == 2
-    cov_step = next(
-        step
-        for step in pytest_steps
-        if step.get("if") == "matrix.python-version == '3.11'"
-    )
-    plain_step = next(
-        step
-        for step in pytest_steps
-        if step.get("if") == "matrix.python-version != '3.11'"
-    )
-    plain_header, wrapper = plain_step["run"].split("\n", 1)
-    cov_header, cov_wrapper = cov_step["run"].split("\n", 1)
-    expected_marker = (
-        "not upstream_source and not requires_runtime and not ppu "
-        "and not cap80 and not cap89"
-    )
-    narrowing_flags = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
-    for header in (plain_header, cov_header):
-        assert header.endswith(" <<'PY'")
-        tokens = shlex.split(header.removesuffix(" <<'PY'"))
-        assert tokens[:8] == [
-            "python",
-            "-",
-            "-m",
-            "pytest",
-            "tests/ut",
-            "-q",
-            "-rs",
-            "-m",
-        ]
-        assert tokens[8] == expected_marker
-        assert not [
-            arg
-            for arg in tokens[9:]
-            if arg.split("=")[0] in narrowing_flags or arg.startswith(("-k", "-m"))
-        ]
-    assert "--cov" not in plain_header
-    assert {"--cov=vllm_sail", "--cov-branch", "--cov-report=xml"} <= set(
-        cov_header.split()
-    )
-    assert cov_wrapper == wrapper
+    (cov_step,) = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
+    assert "if" not in cov_step
+    cov_header, wrapper = cov_step["run"].split("\n", 1)
+    assert cov_header.endswith(" <<'PY'")
+    tokens = shlex.split(cov_header.removesuffix(" <<'PY'"))
+    assert tokens == [
+        "python",
+        "-",
+        "-m",
+        "pytest",
+        "tests/ut",
+        "-q",
+        "-rs",
+        "-m",
+        "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89",
+        "-n",
+        "6",
+        "--dist",
+        "worksteal",
+        "--cov=vllm_sail",
+        "--cov-branch",
+        "--cov-report=term-missing",
+        "--cov-report=xml",
+    ]
     assert wrapper.endswith("\nPY\n")
     wrapper_body = wrapper.removesuffix("PY\n")
     assert "libc.prctl(36, 1, 0, 0, 0)" in wrapper_body
@@ -1630,13 +1623,12 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
-    assert coverage.get("if") == "matrix.python-version == '3.11'"
     assert coverage["with"] == {
         "files": "coverage.xml",
         "override_commit": "${{ inputs.pr_head_sha }}",
         "override_branch": "${{ inputs.pr_head_ref }}",
         "override_pr": "${{ inputs.pr_number }}",
-        "flags": "python-${{ matrix.python-version }}",
+        "flags": "cpu-ut",
         "fail_ci_if_error": False,
     }
 

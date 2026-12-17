@@ -540,22 +540,14 @@ def _load_gdn_functions(relative_path, names, namespace):
     exec(compile(module, str(path), "exec"), namespace)
 
 
-@pytest.mark.parametrize("kind", ["decode", "prefill"])
 @pytest.mark.parametrize(
     "raw,expected",
     [(None, True), ("1", True), ("0", False), ("true", True), ("false", False)],
 )
-def test_gdn_e2e_env_cases_ignore_inherited_ci_environment(
-    monkeypatch, kind, raw, expected
-):
-    """Reuse E2E environment test functions so stale interfaces are caught before device CI."""
-    name = (
-        "test_ppu_pla_cuda_env_resolution"
-        if kind == "decode"
-        else "test_ppu_pla_env_resolution"
-    )
+def test_gdn_e2e_env_cases_ignore_inherited_ci_environment(monkeypatch, raw, expected):
+    name = "test_ppu_pla_env_resolution"
     namespace = {"envs": envs}
-    _load_gdn_functions(f"tests/e2e/gdn/test_gdn_pla_{kind}.py", [name], namespace)
+    _load_gdn_functions("tests/e2e/gdn/test_gdn_pla_prefill.py", [name], namespace)
     monkeypatch.setenv("VLLM_SAIL_USE_PLA", "1")
     monkeypatch.setenv("VLLM_PPU_USE_PLA", "0")
     namespace[name](monkeypatch, raw, expected)

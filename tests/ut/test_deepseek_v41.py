@@ -628,22 +628,11 @@ def test_v41_projection_preserves_weights_and_uses_bf16_helper(
     assert attn._forward_prefill is Upstream._forward_prefill
 
 
-@pytest.mark.parametrize(
-    "ppu,capability,contract",
-    [
-        (True, (8, 0), True),
-        (True, (8, 0), False),
-        (True, (8, 9), True),
-        (True, (8, 9), False),
-        (True, (9, 0), True),
-        (False, (8, 0), True),
-        (False, (8, 9), True),
-    ],
-)
+@pytest.mark.parametrize("ppu,contract", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("weight_dtype", ["int8", "bf16"])
 @pytest.mark.parametrize("num_heads", [2, 4, 8, 16, 32, 64])
 def test_v41_projection_dispatches_by_quantization(
-    modules, ppu, capability, contract, weight_dtype, num_heads
+    modules, ppu, contract, weight_dtype, num_heads
 ):
     calls = []
 

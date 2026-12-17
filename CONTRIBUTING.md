@@ -6,11 +6,11 @@ API, dependency or architecture changes in an issue first.
 
 ## Development environment
 
-The CPU test suite runs with Python 3.10–3.13 and does not require torch, vLLM,
+The CPU test suite runs in CI with Python 3.12 and does not require torch, vLLM,
 the SAIL SDK or a device. From a checkout of this repository:
 
 ```bash
-python3 -m venv .venv-test
+python3.12 -m venv .venv-test
 source .venv-test/bin/activate
 python -m pip install -r requirements/dev.txt
 python -m pytest tests/ut -q
@@ -117,8 +117,8 @@ isolated containers on `sail-cluster`.
 
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
 targeting `main` or `master` and pushes to either branch. It also supports
-manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref across
-Python 3.10–3.13 and gates the PR with a single `CPU UT` check, independently
+manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref on
+Python 3.12 and gates the PR with a single `CPU UT` check, independently
 of `/ci run`.
 
 An authorized [`/ci run`](.github/workflows/ppu-pr-ci.yaml) runs the PPU

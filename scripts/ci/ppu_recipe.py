@@ -1726,14 +1726,6 @@ def _known_visible_device_tokens(
     return [tok.strip() for tok in cvd_raw.split(",") if tok.strip()], False
 
 
-def _known_visible_device_count(
-    effective_env: Mapping[str, str],
-    _topo_devices_per_node: int | None = None,
-) -> int | None:
-    tokens, _disabled = _known_visible_device_tokens(effective_env)
-    return len(tokens) if tokens is not None else None
-
-
 def _validate_topology_flag_and_placeholder_wiring(
     flags: Sequence[str],
     server_env: Mapping[str, Any],
@@ -2605,31 +2597,6 @@ def _eval_single_node_parallel_dp_and_frontend(
     )
 
 
-def _compute_single_node_parallel_dp_and_frontend(
-    entries: list[tuple[str, str | None, bool]],
-    server_env: Mapping[str, Any],
-    *,
-    topo_nodes: int,
-    node_idx: int,
-    context: str,
-    base_env: Mapping[str, str] | None = None,
-    http_port: int = 9985,
-    topo_devices_per_node: int | None = None,
-) -> tuple[int, int, int, int | None, int, bool, str, int]:
-    """Evaluate per-node parallelism, LB mode, and ServeSubcommand frontend contract."""
-    res, _ = _eval_single_node_parallel_dp_and_frontend(
-        entries,
-        server_env,
-        topo_nodes=topo_nodes,
-        node_idx=node_idx,
-        context=context,
-        base_env=base_env,
-        http_port=http_port,
-        topo_devices_per_node=topo_devices_per_node,
-    )
-    return res
-
-
 def _compute_parallel_dp_and_frontend(
     entries: list[tuple[str, str | None, bool]],
     server_env: Mapping[str, Any],
@@ -2708,25 +2675,6 @@ def _compute_parallel_dp_and_frontend(
                 f"{covered_ranks}, expected an exact partition of 0..{dp_val_0 - 1}"
             )
     return first_result
-
-
-def _compute_parallel_and_dp_local(
-    entries: list[tuple[str, str | None, bool]],
-    server_env: Mapping[str, Any],
-    *,
-    topo_nodes: int,
-    context: str,
-    base_env: Mapping[str, str] | None = None,
-) -> tuple[int, int, int, int | None, int, bool]:
-    """Return ``(ppu_count, dp_size, dp_size_local, dpl_explicit, world_within_dp, ext_lb)`` matching pinned vLLM."""
-    res = _compute_parallel_dp_and_frontend(
-        entries,
-        server_env,
-        topo_nodes=topo_nodes,
-        context=context,
-        base_env=base_env,
-    )
-    return res[:6]
 
 
 def _canonical_kv_connector_dict_spec(

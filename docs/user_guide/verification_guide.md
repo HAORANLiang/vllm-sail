@@ -42,12 +42,11 @@ From the plugin checkout, using its test environment:
 python -m pytest tests/ut -q
 ```
 
-The Python 3.10–3.13 CPU matrix uses only `requirements/dev.txt` and selects UT
+The Python 3.12 CPU job uses only `requirements/dev.txt` and selects UT
 that need no torch, vLLM, upstream checkout or device. The PPU pin-UT lane runs
 the remaining source, installed-runtime and device UT with the exact upstream
-checkout prepared. The selections are complementary: each UT belongs to one
-runner tier, though CPU tests repeat across Python versions. Investigate failures
-and report skips; skips are not passing runtime evidence.
+checkout prepared. Each UT belongs to one runner tier. Investigate failures
+and report skips separately from passing tests.
 
 Compatibility UT may intentionally import the plugin checkout beside installed
 vLLM and torch. Record those import paths and set `VLLM_SOURCE_ROOT` to the same
@@ -79,8 +78,10 @@ not establish that module imports, patch installation or device inference work.
 The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
 `pull_request` for PRs targeting `main` or `master` and on `push` to either
 branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
-on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
-not wait for `/ci run`.
+on the Python 3.12 result for the PR merge ref, independently of `/ci run`.
+PR and manual dispatch runs upload coverage to Codecov with the `cpu-ut` flag.
+Push runs still collect coverage but skip the upload because protected branches
+require authentication.
 
 An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
 hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
@@ -91,7 +92,7 @@ builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |
-| CPU UT | Python 3.10–3.13; only `requirements/dev.txt`; excludes `upstream_source`, `requires_runtime`, `ppu`, `cap80` and `cap89`; branch coverage | Test failure fails the workflow; coverage-upload failure does not |
+| CPU UT | Python 3.12; only `requirements/dev.txt`; excludes `upstream_source`, `requires_runtime`, `ppu`, `cap80` and `cap89`; branch coverage | Test failure fails the workflow; coverage-upload failure does not |
 | PPU pin UT | Installed vLLM, SAIL PyTorch, profiling tooling and PPU runtime; runs the complementary source/runtime/device UT selection | Missing source or test failure fails the PPU gate |
 
 The selections are disjoint and cover all collected UT. Runtime requirements
