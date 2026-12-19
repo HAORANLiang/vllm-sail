@@ -2409,6 +2409,13 @@ def test_accuracy_nightly_routes_selected_models(
     assert values.get("light_perf_models", "") == (
         "deepseek-v4.1-flash" if expect_light_perf else ""
     )
+    keys = []
+    if expect_light_perf:
+        policy = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
+        presets = yaml.safe_load(policy.read_text())["tiers"]["light_perf"]["presets"]
+        modes = dict.fromkeys(name.partition("_")[0].lower() for name in presets)
+        keys = [f"{policy.stem}-{mode}" for mode in modes]
+    assert values.get("light_perf_keys", "") == ",".join(keys)
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
         if recipe_slugs:
