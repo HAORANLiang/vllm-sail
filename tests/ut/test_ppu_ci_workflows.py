@@ -3563,6 +3563,89 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         assert expression(gate["if"], context) == (status == "fail")
 
 
+@pytest.mark.parametrize(
+    "layout, symlink, vllm_mode, logs_mode",
+    [
+        ("shared", None, 0o755, 0o755),
+        ("shared", "vllm", 0o755, 0o755),
+        ("shared", "logs", 0o755, 0o755),
+        ("shared", None, 0o775, 0o755),
+        ("shared", None, 0o777, 0o755),
+        ("shared", None, 0o755, 0o775),
+        ("shared", None, 0o755, 0o777),
+        ("legacy", None, 0o755, 0o755),
+        ("legacy", "vllm", 0o755, 0o755),
+        ("legacy", "logs", 0o755, 0o755),
+        ("legacy", None, 0o775, 0o755),
+        ("legacy", None, 0o777, 0o755),
+        ("legacy", None, 0o755, 0o775),
+        ("legacy", None, 0o755, 0o777),
+        ("aliased-legacy", None, 0o775, 0o755),
+        ("parent-segment", None, 0o755, 0o755),
+    ],
+    ids=lambda value: oct(value) if isinstance(value, int) else None,
+)
+def test_recipe_retention_archive_layout(
+    tmp_path, layout, symlink, vllm_mode, logs_mode
+):
+    from scripts.ci.ppu_recipe_retention import retain
+
+    root = tmp_path / "archive"
+    root.mkdir(mode=0o700)
+    logs = root / "vllm" / "logs"
+    logs.mkdir(parents=True)
+    logs.parent.chmod(vllm_mode)
+    logs.chmod(logs_mode)
+    if symlink:
+        component = logs.parent if symlink == "vllm" else logs
+        redirected = tmp_path / "redirected"
+        redirected.mkdir()
+        # Preserve the resolved legacy suffix when vllm is a symlink.
+        target = component.rename(redirected / component.name)
+        component.symlink_to(target, target_is_directory=True)
+
+    configured_root = root
+    if layout == "legacy":
+        configured_root = logs
+    elif layout == "aliased-legacy":
+        alias = tmp_path / "alias"
+        alias.symlink_to(logs.parent, target_is_directory=True)
+        configured_root = alias / "logs"
+    elif layout == "parent-segment":
+        configured_root = logs.parent / ".."
+
+    (tmp_path / "launcher.log").write_text("synthetic log\n")
+    env = {
+        "PPU_CI_PRIVATE_RESULTS_ROOT": str(configured_root),
+        "PPU_CI_SOURCE_SHA": "a" * 40,
+        "PPU_CI_ARTIFACT_DIR": str(tmp_path),
+        "TIER": "fast_sanity",
+        "MODEL_KEY": "test-model",
+        "GITHUB_RUN_ID": "101",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+        "GITHUB_WORKSPACE": str(tmp_path / "workspace"),
+        "RECIPE_OUTCOME": "failure",
+    }
+    leaf = logs / "vllm-sail"
+    error = None
+    if layout == "parent-segment":
+        error = "expected an absolute retention root"
+    elif symlink or (vllm_mode, logs_mode) != (0o755, 0o755):
+        error = "unexpected retention directory type or mode"
+    if error is None:
+        if layout == "legacy":
+            leaf.mkdir(mode=0o700)
+        retain(env)
+        destination = leaf / "101-2/fast_sanity/test-model"
+        assert (destination / "launcher.log").read_text() == "synthetic log\n"
+    else:
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            retain(env)
+        assert not leaf.exists()
+    assert not (logs / "vllm").exists()
+
+
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])
 @pytest.mark.parametrize("exit_code,status", [(0, "pass"), (3, "fail")])
 @pytest.mark.parametrize(
@@ -3599,21 +3682,28 @@ def test_recipe_retention_and_publication(
     retention_root.chmod(
         {"shared_root": 0o755, "writable_root": 0o777}.get(retention_case, 0o700)
     )
+    prefix_dirs = (retention_root / "vllm", retention_root / "vllm" / "logs")
+    subtree = prefix_dirs[-1] / "vllm-sail"
     if retention_case in {"shared_root", "public_subtree"}:
-        subtree = retention_root / "vllm-sail"
+        for directory in prefix_dirs:
+            directory.mkdir()
+            directory.chmod(0o755)
         subtree.mkdir()
         subtree.chmod(0o700 if retention_case == "shared_root" else 0o755)
-    attempt_dir = retention_root / "vllm-sail" / "101-2" / tier
+    attempt_dir = subtree / "101-2" / tier
     retained_dir = attempt_dir / "glm-5.3"
     if retention_case == "retry":
         for directory in (
-            retention_root / "vllm-sail",
+            *prefix_dirs,
+            subtree,
             attempt_dir.parent,
             attempt_dir,
             retained_dir,
         ):
             directory.mkdir(mode=0o700)
-        (retained_dir / "index.json").write_text("original index")
+        index = retained_dir / "index.json"
+        index.write_text("original index")
+        index.chmod(0o600)
     job_summary = tmp_path / "job-summary.md"
     private_summary = {
         "path": str(retention_root),
@@ -3769,16 +3859,18 @@ def test_recipe_retention_and_publication(
                 for name, source in retained_sources.items()
             },
         }
-        for entry in retention_root.rglob("*"):
-            assert stat.S_IMODE(entry.stat().st_mode) == (
-                0o700 if entry.is_dir() else 0o600
-            )
         for name, source in retained_sources.items():
             assert (retained_dir / name).read_bytes() == source.read_bytes()
     elif retention_case == "retry":
         assert (retained_dir / "index.json").read_text() == "original index"
     else:
         assert not retained_dir.exists()
+    if expected_retention == "retained" or retention_case == "retry":
+        for entry in retention_root.rglob("*"):
+            expected_mode = 0o700 if entry.is_dir() else 0o600
+            if retention_case == "shared_root" and entry in prefix_dirs:
+                expected_mode = 0o755
+            assert stat.S_IMODE(entry.stat().st_mode) == expected_mode
     assert not list(retention_root.rglob(".staging-*"))
     if expected_retention == "not_configured":
         assert (
@@ -3943,7 +4035,9 @@ def test_failed_recipe_retains_logs_without_summary(
         check=True,
     )
     assert outputs.read_text() == "retention=retained\n"
-    destination = retention_root / "vllm-sail" / "101-2" / tier / "test-model"
+    destination = (
+        retention_root / "vllm" / "logs" / "vllm-sail" / "101-2" / tier / "test-model"
+    )
     index = json.loads((destination / "index.json").read_text())
     assert index["files"] == {
         Path(name).name: hashlib.sha256(value.encode()).hexdigest()
@@ -6366,7 +6460,8 @@ def test_k8s_pin_ut_retains_failure_logs(tmp_path, case):
     assert str(retention_root) not in result.stdout + result.stderr
     assert message.strip() not in result.stdout + result.stderr
 
-    destination = retention_root / "vllm-sail" / "101-2" / "pin_ut" / "main-verified"
+    archive_base = retention_root / "vllm" / "logs" / "vllm-sail"
+    destination = archive_base / "101-2" / "pin_ut" / "main-verified"
     if status != "retained":
         assert not destination.exists()
         return
