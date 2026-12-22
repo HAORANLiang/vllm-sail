@@ -25,6 +25,8 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
   format follows the loaded ``wo_a`` or the existing
   ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` override;
 * ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (metadata and KV geometry are unchanged).
+* ``VLLM_SAIL_L20_DECODE=1`` selects paged Decode HeadSplit for prefill on
+  H64 ratio-1 layers in the last 20 backbone layers with NVFP4 compressed KV.
   When ``uses_int8_w8a8(vllm_config)`` is True, the ``fp8_ds_mla`` raw-byte
   allocator binds INT8 SWA / ratio=2 INT4 compressed; False retains floating-point KV,
   defaulting to MXFP8/528B for both SWA and compressed KV. Explicitly enabling
@@ -138,6 +140,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
+    compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
 from vllm.models.deepseek_v41.common.ops.fused_layout import WV_GROUP_SIZE
@@ -759,11 +762,23 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 self.compress_ratio,
                 self.compressed_bytes_per_token,
             )
+        self._head_split_prefill = False
         if self._nvfp4_kv:
             if self.kv_cache_dtype != "nvfp4_ds_mla" or not self.kv_mxfp8:
                 raise ValueError(
                     "NVFP4 KV requires nvfp4_ds_mla and the 528B SWA main record"
                 )
+            # V4.1 Flash L20-L39 share the last KV source. Select by backbone
+            # depth as well as layout: draft layers follow the backbone.
+            if (
+                ppu_envs.VLLM_SAIL_L20_DECODE
+                and self.compress_ratio == 1
+                and self.padded_heads == 64
+                and self.compressed_bytes_per_token == 288
+            ):
+                hf = config.model_config.hf_config
+                depth = getattr(hf, "text_config", hf).num_hidden_layers
+                self._head_split_prefill = 0 < depth - self.layer_id <= 20
             logger.warning_once(
                 "[vllm_sail] NVFP4 compressed KV selected (288B instead of "
                 "528B): the record is lossy and its PPU write/gather Triton "
@@ -1282,13 +1297,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             flashmla_metadata, swa_metadata
         )
         assert swa_metadata.decode_swa_indices is not None
-        swa_kv_cache = self.swa_cache_layer.kv_cache
         indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
         if getattr(self, "_direct_int_kv", False):
             return self._forward_decode_direct_int(
                 q,
                 positions_int32,
-                swa_kv_cache,
+                self.swa_cache_layer.kv_cache,
                 indices,
                 swa_metadata.decode_swa_lens,
                 extra_cache,
@@ -1296,6 +1310,30 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 extra_len,
                 out,
             )
+        self._forward_paged_float(
+            q,
+            positions_int32,
+            indices,
+            swa_metadata.decode_swa_lens,
+            extra_cache,
+            extra_idx,
+            extra_len,
+            out,
+        )
+
+    def _forward_paged_float(
+        self,
+        q: torch.Tensor,
+        positions_int32: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        extra_idx: torch.Tensor | None,
+        extra_len: torch.Tensor | None,
+        out,
+    ) -> None:
+        """Run FlashMLA Decode on physical slots for either query segment."""
+        swa_kv_cache = self.swa_cache_layer.kv_cache
         float_kv_cache = _mxfp8_kv_view(swa_kv_cache)
         # Raw uint8 extra storage inherits main-cache FP8/FP4 encoding; 288B NVFP4 remains unchanged.
         extra_bytes = 0 if extra_cache is None else extra_cache.shape[-1]
@@ -1334,7 +1372,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             sm_scale=self.scale,
             d_v=_HEAD_DIM_V,
             attn_sink=self.attn_sink,
-            topk_length=swa_metadata.decode_swa_lens,
+            topk_length=lengths,
             extra_k_cache=extra_cache,
             extra_indices_in_kvcache=extra_idx,
             extra_topk_length=extra_len,
@@ -1343,6 +1381,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # shared step buffer, so copy this segment in (layouts match; strides
         # may differ per alignment, copy_ handles that element-wise).
         self._store_attn_output(out, out_data, out_sf)
+
+    def _reserve_prefill_workspace(self, q: torch.Tensor) -> None:
+        # The paged path never gathers a full BF16 copy of the prefix.
+        if not self._head_split_prefill:
+            super()._reserve_prefill_workspace(q)
 
     def _forward_prefill_mega(
         self,
@@ -1353,12 +1396,44 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
+        """Use paged Decode HeadSplit for the tail, gathered BF16 elsewhere."""
+        if self._head_split_prefill:
+            n = swa_metadata.num_prefill_tokens
+            if not n:
+                return
+            assert flashmla_metadata is not None
+            assert self.topk_indices_buffer is not None
+            assert swa_metadata.token_to_req_indices is not None
+            assert swa_metadata.is_valid_token is not None
+            assert swa_metadata.prefill_swa_indices is not None
+            assert swa_metadata.prefill_swa_lens is not None
+            # Q, positions and SWA slots are prefill-local. The indexer and
+            # request IDs span the decode-first batch, so keep the full block
+            # table and exclude both the decode prefix and DP padding.
+            rows = slice(token_base, token_base + n)
+            extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                self.topk_indices_buffer[rows],
+                swa_metadata.token_to_req_indices[rows],
+                flashmla_metadata.block_table,
+                flashmla_metadata.block_size // self.compress_ratio,
+                swa_metadata.is_valid_token[rows],
+            )
+            logger.info_once(
+                "[vllm_sail] L20 prefill: paged Decode HeadSplit "
+                "(H64, MXFP8 SWA, NVFP4 compressed KV)"
+            )
+            return self._forward_paged_float(
+                q[:n],
+                positions_int32[:n].to(torch.int32),
+                swa_metadata.prefill_swa_indices.view(n, -1),
+                swa_metadata.prefill_swa_lens,
+                self._compressed_kv_cache().unsqueeze(-2),
+                extra_idx,
+                extra_len,
+                _token_slice(out, token_base, token_base + n),
+            )
 
-        Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        workspace and index combining); only the kernel call and the output
-        handling are PPU-specific.
-        """
+        # Gathered prefill follows the upstream chunk plan and workspace.
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast

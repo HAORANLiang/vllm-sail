@@ -54,6 +54,8 @@ _SWITCH_NAMES = (
     "VLLM_PPU_PPU_KV_MXFP8",
     "VLLM_SAIL_PPU_KV_NVFP4",
     "VLLM_PPU_PPU_KV_NVFP4",
+    "VLLM_SAIL_L20_DECODE",
+    "VLLM_PPU_L20_DECODE",
     "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
     "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
 )
@@ -209,6 +211,7 @@ def gate(modules, monkeypatch):
     modules(
         "vllm.models.deepseek_v41.common.ops",
         combine_topk_swa_indices=lambda *a, **k: None,
+        compute_global_topk_indices_and_lens=lambda *a, **k: None,
         dequantize_and_gather_k_cache=lambda *a, **k: None,
     )
     modules("vllm.models.deepseek_v41.common.ops.fused_layout", WV_GROUP_SIZE=8)
@@ -490,7 +493,9 @@ def test_direct_integer_decode_never_uses_staging_or_fp_view():
     assert "int_kv_packed=packed_output" in body
     decode = _method_source("_forward_decode_mega")
     assert "_try_forward_decode_int_packed" not in decode
-    assert decode.index("_forward_decode_direct_int(") < decode.index("_mxfp8_kv_view(")
+    assert decode.index("_forward_decode_direct_int(") < decode.index(
+        "_forward_paged_float("
+    )
 
 
 def test_direct_integer_gate_open(gate):
@@ -924,7 +929,7 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
     decode = next(
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_forward_decode_mega"
+        if isinstance(node, ast.FunctionDef) and node.name == "_forward_paged_float"
     )
     body = ast.get_source_segment(source, decode) or ""
     assert "extra_kv_bytes=%d" in body, (
@@ -1631,9 +1636,9 @@ def test_o_proj_asserts_the_selected_scale_format() -> None:
 
 def test_both_call_sites_share_the_output_scale_args() -> None:
     """No call site may hardcode one arm's flags independently."""
-    for name in ("_forward_decode_mega", "_forward_prefill_mega"):
+    for name in ("_forward_paged_float", "_forward_prefill_mega"):
         body = _method_source(name)
-        entry = "decode" if name == "_forward_decode_mega" else "prefill"
+        entry = "decode" if name == "_forward_paged_float" else "prefill"
         assert f'**self._fused_output_args("{entry}")' in body, (
             f"{name} no longer takes the dtype-aware output-format arguments"
         )
@@ -1898,6 +1903,7 @@ def numerics(modules, monkeypatch):
     modules(
         "vllm.models.deepseek_v41.common.ops",
         combine_topk_swa_indices=lambda *a, **k: None,
+        compute_global_topk_indices_and_lens=lambda *a, **k: None,
         dequantize_and_gather_k_cache=lambda *a, **k: None,
     )
     modules("vllm.models.deepseek_v41.common.ops.fused_layout", WV_GROUP_SIZE=8)
@@ -2039,11 +2045,11 @@ def test_mxfp8_main_view_rejects_other_encodings(numerics, width, dtype):
 
 
 def test_fused_decode_declares_main_encoding_and_retains_lengths():
-    body = _method_source("_forward_decode_mega")
+    body = _method_source("_forward_paged_float")
     assert "_mxfp8_kv_view(swa_kv_cache)" in body
     assert "k_cache=float_kv_cache.unsqueeze(-2)" in body
     assert "extra_k_cache=extra_cache" in body
-    assert "topk_length=swa_metadata.decode_swa_lens" in body
+    assert "topk_length=lengths" in body
     assert "extra_topk_length=extra_len" in body
 
 
@@ -2600,6 +2606,110 @@ def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, act
         assert len(calls) == 1
         assert calls[0][1]["extra_k_cache"] is extra
         assert calls[0][1]["k_cache"].dtype == "float8_e4m3fn"
+        assert calls[0][1]["topk_length"] is lens
+
+
+@pytest.mark.parametrize(
+    "depth,ratio,heads,nvfp4,enabled,expected",
+    [
+        (40, 1, 64, True, False, ()),
+        (40, 1, 64, True, True, range(20, 40)),
+        (48, 1, 64, True, True, range(28, 48)),
+        (40, 2, 64, True, True, ()),
+        (40, 0, 64, True, True, ()),
+        (40, 1, 128, True, True, ()),
+        (40, 1, 64, False, True, ()),
+    ],
+)
+def test_head_split_prefill_backbone_layers(
+    gate, depth, ratio, heads, nvfp4, enabled, expected
+):
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    parent = cls.__bases__[0]
+    init = parent.__init__
+
+    def init_layer(self, config, layer_id):
+        init(self, config)
+        self.layer_id = layer_id
+        self.padded_heads = heads
+        self.compress_ratio = ratio
+
+    gate.monkeypatch.setattr(parent, "__init__", init_layer)
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(int(nvfp4)))
+    if enabled:
+        gate.monkeypatch.setenv("VLLM_SAIL_L20_DECODE", "1")
+    gate.set_wheel("api")
+    config = _config(tp=1, nested=True, sliding_window=128)
+    config.model_config.hf_config.text_config.num_hidden_layers = depth
+    # Include the MTP layers beyond the last backbone layer.
+    layers = [cls(config, i) for i in range(depth + 3)]
+    selected = [layer.layer_id for layer in layers if layer._head_split_prefill]
+    assert selected == list(expected)
+    reserved = []
+    gate.monkeypatch.setattr(
+        parent,
+        "_reserve_prefill_workspace",
+        lambda layer, q: reserved.append(layer.layer_id),
+        raising=False,
+    )
+    for layer in layers:
+        layer._reserve_prefill_workspace(None)
+    assert reserved == [i for i in range(depth + 3) if i not in expected]
+
+
+def test_head_split_prefill_mixed_batch(packed_case, monkeypatch):
+    case = packed_case
+    layer = case.layer
+    layer._head_split_prefill = layer._nvfp4_kv = True
+    layer.compress_ratio = 1
+    layer.compressed_bytes_per_token = 288
+    layer._use_int8_wo_a = lambda: False
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
+    layer._compressed_kv_cache = lambda: _PackedTensor((9, 64, 288))
+    layer.topk_indices_buffer = list(range(7))
+    # Two decode rows, three prefill rows across two requests, two DP pads.
+    swa = SimpleNamespace(
+        num_prefill_tokens=3,
+        prefill_swa_indices=_PackedTensor((3, 1, 128), "int32"),
+        prefill_swa_lens=[4, 5, 1],
+        token_to_req_indices=[0, 1, 2, 2, 3, -1, -1],
+        is_valid_token=[True] * 5 + [False] * 2,
+    )
+    flash = SimpleNamespace(block_table=object(), block_size=64)
+    extra_idx = _PackedTensor((3, 512), "int32")
+    extra_len = [512, 512, 1]
+
+    def map_slots(topk, req_ids, table, block_size, valid):
+        assert topk == [2, 3, 4] and req_ids == [2, 2, 3]
+        assert table is flash.block_table and block_size == 64
+        assert valid == [True] * 3
+        return extra_idx, extra_len
+
+    def fused(entry, **kw):
+        assert entry == "decode"
+        assert kw["q"].shape == (3, 64, 512)
+        assert kw["token_positions"].dtype == "int32"
+        assert kw["indices_in_kvcache"].shape == (3, 128)
+        assert kw["topk_length"] is swa.prefill_swa_lens
+        assert kw["extra_k_cache"].shape == (9, 64, 1, 288)
+        assert kw["extra_indices_in_kvcache"] is extra_idx
+        assert kw["extra_topk_length"] is extra_len
+        return "data", "scale", None
+
+    class PaddedRows(_PackedTensor):
+        def __getitem__(self, rows):
+            assert rows == slice(None, 3)
+            return _PackedTensor((3, *self.shape[1:]), self.dtype)
+
+    stored = []
+    monkeypatch.setattr(case.module, "compute_global_topk_indices_and_lens", map_slots)
+    monkeypatch.setattr(case.module, "_call_fused", fused)
+    monkeypatch.setattr(case.module, "_token_slice", lambda *args: args)
+    layer._store_attn_output = lambda *args: stored.append(args)
+    q = PaddedRows((5, 64, 512), "bfloat16")
+    positions = PaddedRows((5,), "int64")
+    layer._forward_prefill_mega(q, positions, flash, swa, "out", 2)
+    assert stored == [(("out", 2, 5), "data", "scale")]
 
 
 @pytest.mark.parametrize("heads", [32, 64])

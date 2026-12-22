@@ -93,6 +93,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     modules(
         "vllm.models.deepseek_v41.common.ops",
         combine_topk_swa_indices=lambda *a, **k: None,
+        compute_global_topk_indices_and_lens=lambda *a, **k: None,
         dequantize_and_gather_k_cache=lambda *a, **k: None,
     )
     modules("vllm.models.deepseek_v41.common.ops.fused_layout", WV_GROUP_SIZE=8)

@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
+    VLLM_SAIL_L20_DECODE: bool = False
     VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
@@ -142,6 +143,7 @@ if TYPE_CHECKING:
     VLLM_PPU_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_PPU_PPU_KV_MXFP8: bool = False
     VLLM_PPU_PPU_KV_NVFP4: bool = False
+    VLLM_PPU_L20_DECODE: bool = False
     VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT: str | None = None
 
@@ -717,6 +719,17 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "NVFP4 requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
             "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu-M890 (capability 8.9) "
             "and `sliding_window % 8 == 0` (lossy)."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_L20_DECODE",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Use paged FlashMLA Decode HeadSplit for prefill on H64, ratio-1 "
+            "layers in the final 20 backbone layers of DeepSeek V4.1 Flash. "
+            "Requires fused attention with MXFP8 SWA and NVFP4 compressed KV "
+            "on Zhenwu M890. Ordinary decode and draft layers are unchanged."
         ),
     ),
     # Output FP8 scale format of the fused V4.1 norm-rope attention kernel.

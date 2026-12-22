@@ -1019,6 +1019,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
     perm = mega._upstream_mega.o_fused_permutation(8, 512).to("cuda")
     layer = SimpleNamespace(
         compress_ratio=ratio,
+        _head_split_prefill=False,
         PREFILL_CHUNK_SIZE=4096,
         max_num_batched_tokens=tokens,
         topk_indices_buffer=topk,
