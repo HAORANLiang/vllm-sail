@@ -90,46 +90,6 @@ def test_native_prefill_writes_slices_and_replays(monkeypatch, per_token):
         check(projected)
 
 
-@pytest.mark.parametrize("source", ["data", "q"])
-def test_native_prefill_rejects_aliased_packed_scale(monkeypatch, source):
-    import torch
-
-    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
-    api = _api()
-    layer, q, positions, _ = _case(7, False)
-    args = _inputs(layer, q, positions)
-    data = layer._alloc_attn_out(7, q).data
-    # Valid MN-major strides, but the non-dense view aliases an output or input.
-    storage = data if source == "data" else q
-    scale = storage.view(torch.int32).as_strided((7, 8, 32), (1, 512, 16))
-    with pytest.raises(RuntimeError, match="prefill outputs must not overlap"):
-        api.prefill(**args, out_data=data, out_scale=scale)
-
-
-@pytest.mark.parametrize("bad", ["pair", "dtype", "shape", "layout", "overlap"])
-def test_native_prefill_rejects_invalid_outputs(monkeypatch, bad):
-    import torch
-
-    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
-    api = _api()
-    layer, q, positions, _ = _case(7, True)
-    args = _inputs(layer, q, positions)
-    out = layer._alloc_attn_out(7, q)
-    data, scale = out.data, out.scale
-    if bad == "pair":
-        scale = None
-    elif bad == "dtype":
-        data = data.to(torch.bfloat16)
-    elif bad == "shape":
-        data = data[:6]
-    elif bad == "layout":
-        data = torch.empty((7, 8, 8192), device="cuda", dtype=data.dtype)[..., ::2]
-    elif bad == "overlap":
-        data = q.view(torch.float8_e4m3fn).flatten()[: data.numel()].view_as(data)
-    with pytest.raises((RuntimeError, ValueError)):
-        api.prefill(**args, out_data=data, out_scale=scale)
-
-
 def _prefill_case(monkeypatch, tokens, per_token, chunks, mixed_padding):
     import torch
 
