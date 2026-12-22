@@ -163,7 +163,7 @@ def gate(modules, monkeypatch):
         info_once=lambda msg, *a: logs.append((msg, a)),
         warning_once=lambda msg, *a: warnings.append((msg, a)),
     )
-    modules("torch")
+    modules("torch", Tensor=type("Tensor", (), {}), bfloat16="bf16")
     modules("vllm.logger", init_logger=lambda name: logger)
     modules(
         "vllm.model_executor.layers.fusion.quant_activation",
@@ -1004,7 +1004,7 @@ def test_fp8_o_proj_passes_attention_data_and_scale_to_einsum(gate, modules):
     module = gate.module
     torch = module.torch
     torch.bfloat16, torch.float8_e4m3fn, torch.float32 = object(), object(), object()
-    torch.empty = Mock()
+    torch.empty = Mock(return_value=Mock(shape=(3, 1, 1024), dtype=torch.bfloat16))
     einsum = Mock()
     torch.ops = SimpleNamespace(
         vllm=SimpleNamespace(deepseek_v4_fp8_channel_einsum=einsum)
@@ -1046,6 +1046,88 @@ def test_fp8_o_proj_passes_attention_data_and_scale_to_einsum(gate, modules):
     attn_out.scale.__getitem__.assert_called_once_with((slice(None), slice(None, 1)))
     layer.wo_a.weight.view.assert_called_once_with(1, 1024, 4096)
     layer.wo_a.weight_scale.reshape.assert_called_once_with(1, 1024, 1)
+
+
+def test_projected_output_survives_changes_in_batch_geometry(
+    gate, modules, monkeypatch
+):
+    """A captured WO-B consumer must see the same storage even when the split changes."""
+    from unittest.mock import Mock
+
+    m = gate.module
+    ctx = SimpleNamespace(attn_metadata=None)
+    modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    cls = m.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer._uses_channelwise_o_proj = True
+    layer.wo_a = SimpleNamespace(weight=SimpleNamespace(dtype="fp8"))
+    layer.padded_heads, layer.n_local_groups, layer.o_lora_rank = 64, 1, 1024
+    layer.swa_cache_layer = SimpleNamespace(prefix="swa")
+    layer.compressed_cache_prefix = None
+    layer.compress_ratio, layer.PREFILL_CHUNK_SIZE = 0, 4
+    layer._reserve_prefill_workspace = Mock()
+    layer._wo_b_proj = Mock(side_effect=lambda x: x)
+
+    class Rows(m.torch.Tensor):
+        def __init__(self, shape, dtype, device, rows=None):
+            self.shape, self.dtype, self.device = shape, dtype, device
+            self.rows = rows if rows is not None else [[-1] for _ in range(shape[0])]
+
+        def __getitem__(self, key):
+            view = self.rows[key]
+            return Rows((len(view), *self.shape[1:]), self.dtype, self.device, view)
+
+        def fill_(self, value):
+            for row in self.rows:
+                row[0] = value
+
+        def zero_(self):
+            self.fill_(0)
+
+        def flatten(self, dim):
+            assert dim == 1
+            return self.rows
+
+    monkeypatch.setattr(m.torch, "empty", Rows, raising=False)
+    q = Rows((8, 64, 512), "bf16", "cuda")
+    out = layer._alloc_attn_out(8, q)
+    assert out.shape == (8, 1, 1024) and out.dtype == m.torch.bfloat16
+    layer.forward_mqa(q, None, q, out)
+    layer._reserve_prefill_workspace.assert_called_once_with(q)
+    assert out.rows == [[0]] * 8
+    layer._forward_decode_mega = lambda q, pos, meta, swa, dest: dest.fill_(1)
+    layer._forward_prefill_mega = lambda q, pos, meta, swa, dest, offset: dest.fill_(2)
+    pair = SimpleNamespace(data=object(), scale=object())
+    layer._alloc_attn_out = Mock(return_value=pair)
+    assemble = Mock()
+    monkeypatch.setattr(
+        m.DeepseekV4MegaAttnAttention, "forward_mqa", assemble, raising=False
+    )
+    project = Mock(side_effect=lambda data, scale, dest: dest.fill_(3))
+    layer._channelwise_wo_a_into = project
+    for decode, prefill, chunks, value in [
+        (8, 0, 0, 1),
+        (0, 5, 1, 2),
+        (2, 4, 1, 3),
+        (0, 7, 2, 3),
+        (1, 0, 0, 1),
+        (0, 0, 0, 0),
+    ]:
+        ctx.attn_metadata = {
+            "swa": SimpleNamespace(
+                num_decode_tokens=decode,
+                num_prefill_tokens=prefill,
+                num_prefills=chunks,
+                get_prefill_chunk_plan=Mock(return_value=[None] * chunks),
+            )
+        }
+        layer.forward_mqa(q, None, q, out)
+        result = layer._o_proj(out, q)
+        live = decode + prefill
+        assert result is out.rows
+        assert result == [[value]] * live + [[0]] * (8 - live)
+    assert assemble.call_count == project.call_count == 2
+    assert layer._wo_b_proj.call_count == 6
 
 
 def test_o_proj_asserts_the_selected_scale_format() -> None:

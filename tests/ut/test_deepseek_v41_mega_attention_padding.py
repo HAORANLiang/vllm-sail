@@ -73,7 +73,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
 
     # Mirror the gate-test mock surface: the module under test only needs its
     # imports satisfied; no kernel runs in this test.
-    modules("torch")
+    modules("torch", Tensor=type("Tensor", (), {}))
     modules(
         "vllm.logger",
         init_logger=lambda name: SimpleNamespace(info_once=lambda *a, **k: None),

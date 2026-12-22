@@ -53,7 +53,7 @@ def test_native_prefill_writes_slices_and_replays(monkeypatch, per_token):
     api = _api()
     layer, q, positions, _ = _case(7, per_token)
     args = _inputs(layer, q, positions)
-    out = layer._alloc_attn_out(15, q)
+    out = layer._alloc_attn_out(15, q, project=False)
     out.data.view(torch.uint8).fill_(19)
     out.scale.fill_(3)
     chunk = _token_slice(out, 3, 10)
@@ -98,7 +98,7 @@ def test_native_prefill_rejects_invalid_outputs(monkeypatch, bad):
     api = _api()
     layer, q, positions, _ = _case(7, True)
     args = _inputs(layer, q, positions)
-    out = layer._alloc_attn_out(7, q)
+    out = layer._alloc_attn_out(7, q, project=False)
     data, scale = out.data, out.scale
     if bad == "pair":
         scale = None
@@ -174,10 +174,41 @@ def _prefill_case(monkeypatch, tokens, per_token, chunks, mixed_padding):
     return layer, q, positions, swa
 
 
-def _step(layer, q, positions):
-    out = layer._alloc_attn_out(q.shape[0], q)
+def _step(layer, q, positions, *, project=False):
+    # Caller-owned output ABI tests require the quantized pair.
+    out = layer._alloc_attn_out(q.shape[0], q, project=project)
     layer._sparse_indexer_and_attn(q, None, None, None, q, None, positions, out)
     return out, layer._o_proj(out, positions)
+
+
+@pytest.mark.parametrize(
+    "chunks,mixed", [(0, False), (1, False), (2, False), (1, True)]
+)
+def test_channelwise_projected_output_without_prefill_abi(monkeypatch, chunks, mixed):
+    import torch
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import override_forward_context
+
+    import vllm_sail.models.deepseek_v41.flash_mla_mega_attn as module
+
+    monkeypatch.setattr(module._fused_api(), "PREFILL_OUTPUT_ABI", 0, raising=False)
+    if chunks:
+        layer, q, pos, swa = _prefill_case(monkeypatch, 32, True, chunks, mixed)
+    else:
+        layer, q, pos, swa = _case(32, True)
+    context = SimpleNamespace(
+        attn_metadata={"swa": swa},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        additional_kwargs={},
+    )
+    with override_forward_context(context):
+        _, expected = _step(layer, q, pos)
+        out, actual = _step(layer, q, pos, project=True)
+        assert out.shape == (q.shape[0], layer.n_local_groups, layer.o_lora_rank)
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if mixed:
+            assert torch.all(out[-2:] == 0)
 
 
 @pytest.mark.parametrize("mode", ["NONE", "FULL", "PIECEWISE"])
