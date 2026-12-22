@@ -12,7 +12,8 @@ outputs and fp32 state pools:
   use ``k_last``.
 * Non-speculative varlen references use contiguous 2D per-token slot tables;
   PLA uses 1D per-sequence final-state slots.
-* bf16 states, non-128 head dimensions, and int64 accepted tokens must use Triton.
+* FP32 or mixed QKV activations, BF16 states, non-128 head dimensions, and
+  int64 accepted tokens must use Triton.
 * Calls wrapping real PLA functions verify dispatch; numerical equality alone
   is not dispatch evidence.
 * ``NULL_BLOCK_ID=0`` and unused slots remain unchanged; padding does not affect
@@ -101,6 +102,7 @@ def _force_cuda(
 def _make_decode_inputs(
     batch: int,
     *,
+    activation_dtype: torch.dtype = torch.bfloat16,
     state_dtype: torch.dtype = torch.float32,
     num_slots: int | None = None,
     query_lens: list[int] | None = None,
@@ -119,13 +121,13 @@ def _make_decode_inputs(
     assert len(query_lens) == batch
     total = sum(query_lens)
 
-    q = torch.randn(1, total, H, head_dim, dtype=torch.bfloat16, device=DEVICE) * 0.1
-    k = torch.randn(1, total, H, head_dim, dtype=torch.bfloat16, device=DEVICE) * 0.1
-    v = torch.randn(1, total, HV, head_dim, dtype=torch.bfloat16, device=DEVICE) * 0.1
-    a = torch.randn(total, HV, dtype=torch.bfloat16, device=DEVICE) * 0.1
-    b = torch.randn(total, HV, dtype=torch.bfloat16, device=DEVICE) * 0.1
+    q = torch.randn(1, total, H, head_dim, dtype=activation_dtype, device=DEVICE) * 0.1
+    k = torch.randn(1, total, H, head_dim, dtype=activation_dtype, device=DEVICE) * 0.1
+    v = torch.randn(1, total, HV, head_dim, dtype=activation_dtype, device=DEVICE) * 0.1
+    a = torch.randn(total, HV, dtype=activation_dtype, device=DEVICE) * 0.1
+    b = torch.randn(total, HV, dtype=activation_dtype, device=DEVICE) * 0.1
     A_log = torch.randn(HV, dtype=torch.float32, device=DEVICE) * 0.1
-    dt_bias = torch.randn(HV, dtype=torch.bfloat16, device=DEVICE) * 0.1
+    dt_bias = torch.randn(HV, dtype=activation_dtype, device=DEVICE) * 0.1
     ssm_state = (
         torch.randn(num_slots, HV, head_dim, head_dim, dtype=state_dtype, device=DEVICE)
         * 0.05
@@ -211,9 +213,8 @@ def _assert_parity(
     cuda_state: torch.Tensor,
     triton_state: torch.Tensor,
 ) -> None:
-    # bf16 outputs: vLLM default tolerances. fp32 state pool: both kernels
-    # accumulate in fp32 and differ only in softplus/exp implementation
-    # details, so a non-bitwise tolerance is used.
+    # Use vLLM tolerances for FP16/BF16 outputs. Both kernels accumulate
+    # in FP32, with small differences in their softplus/exp implementations.
     torch.testing.assert_close(
         cuda_out,
         triton_out,
@@ -244,11 +245,12 @@ def _bench(fn, *, warmup: int = 10, iters: int = 50) -> tuple[float, float]:
 # CUDA vs Triton numerical parity
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("batch", [1, 4, 32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_packed_decode_cuda_matches_triton(
-    monkeypatch: pytest.MonkeyPatch, batch: int
+    monkeypatch: pytest.MonkeyPatch, batch: int, dtype: torch.dtype
 ) -> None:
     pla_module = _requires_ppu_pla()
-    inp = _make_decode_inputs(batch, state_dtype=torch.float32, seed=batch)
+    inp = _make_decode_inputs(batch, activation_dtype=dtype, seed=batch)
 
     _force_triton(monkeypatch)
     state_t = inp.ssm_state.clone()
@@ -271,13 +273,14 @@ def test_packed_decode_cuda_matches_triton(
         [2, 1, 3],  # varlen (mixed token counts per request)
     ],
 )
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_update_cuda_matches_triton(
-    monkeypatch: pytest.MonkeyPatch, query_lens: list[int]
+    monkeypatch: pytest.MonkeyPatch, query_lens: list[int], dtype: torch.dtype
 ) -> None:
     pla_module = _requires_ppu_pla()
     batch = len(query_lens)
     inp = _make_decode_inputs(
-        batch, state_dtype=torch.float32, query_lens=query_lens, seed=sum(query_lens)
+        batch, activation_dtype=dtype, query_lens=query_lens, seed=sum(query_lens)
     )
     # Non-speculative PLA uses one final-state slot per sequence; in-place
     # Triton reads a slot per token. Repeating a slot across each row yields
@@ -311,10 +314,141 @@ def test_update_cuda_matches_triton(
     torch.testing.assert_close(state_c[0], inp.ssm_state[0], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(("batch", "is_kda"), [(64, False), (16, True)])
+def test_pla_miss_flattened_decode_matches_triton(monkeypatch, batch, is_kda):
+    """Force a pre-launch miss regardless of the installed PLA tile coverage."""
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(batch, seed=17)
+    if is_kda:
+        inp.a = torch.randn(batch, HV, K, device=DEVICE, dtype=inp.q.dtype)
+        inp.dt_bias = torch.randn(HV, K, device=DEVICE, dtype=inp.q.dtype)
+
+    _force_triton(monkeypatch)
+    expected_state = inp.ssm_state.clone()
+    expected = _run_update(inp, expected_state, is_kda=is_kda)
+
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    calls.k_last.side_effect = RuntimeError("No kernel instantiation for BV=16")
+    state = inp.ssm_state.clone()
+    out = _run_update(inp, state, is_kda=is_kda)
+
+    calls.k_last.assert_called_once()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+
+
+def test_pla_miss_mixed_batch_uses_decode_prefix(monkeypatch):
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(2, num_slots=4, seed=19)
+    # Qwen passes block_table[:, 0] for the whole batch, but only the
+    # first two rows have decode tokens. The last slot belongs to prefill.
+    table = torch.tensor([[2, 0], [1, 0], [3, 0]], dtype=torch.int32, device=DEVICE)
+    _force_triton(monkeypatch)
+    expected_state = inp.ssm_state.clone()
+    expected = _run_update(inp, expected_state, ssm_state_indices=table[:2, 0])
+
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    calls.k_last.side_effect = RuntimeError("No kernel instantiation for BV=16")
+    state = inp.ssm_state.clone()
+    out = _run_update(inp, state, ssm_state_indices=table[:, 0])
+
+    calls.k_last.assert_called_once()
+    torch.testing.assert_close(calls.k_last.call_args.args[10], table[:2, 0])
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+    torch.testing.assert_close(state[3], inp.ssm_state[3], atol=0, rtol=0)
+
+
+def test_pla_miss_qwen_warmup_preserves_null_slot(monkeypatch):
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(1, seed=20)
+    state = inp.ssm_state[:1].flatten(1).clone()
+    indices = torch.zeros((1, 1), dtype=torch.int32, device=DEVICE)
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    calls.k_last.side_effect = RuntimeError("No kernel instantiation for BV=16")
+    out = _run_update(
+        inp,
+        state,
+        a=inp.a.unsqueeze(0),
+        b=inp.b.unsqueeze(0),
+        ssm_state_indices=indices,
+    )
+
+    calls.k_last.assert_called_once()
+    assert calls.k_last.call_args.args[10] is indices
+    assert out.shape == inp.v.shape  # The kernel skips the null slot.
+    torch.testing.assert_close(state, inp.ssm_state[:1].flatten(1), atol=0, rtol=0)
+
+
+def test_pla_miss_multi_token_kda_preserves_state(monkeypatch):
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(1, query_lens=[2], seed=18)
+    inp.a = torch.randn(2, HV, K, device=DEVICE, dtype=inp.q.dtype)
+    inp.dt_bias = torch.randn(HV, K, device=DEVICE, dtype=torch.float32)
+    indices = inp.ssm_state_indices[:, None].repeat(1, 2)
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    error = RuntimeError("No kernel instantiation for BV=16")
+    calls.k_last.side_effect = error
+    state = inp.ssm_state.clone()
+    with pytest.raises(RuntimeError) as caught:
+        _run_update(inp, state, is_kda=True, ssm_state_indices=indices)
+    assert caught.value is error
+    torch.testing.assert_close(state, inp.ssm_state, atol=0, rtol=0)
+
+
 # ---------------------------------------------------------------------------
 # fallback gating: CUDA-eligible handles present, but the call must fall
 # back to Triton -> results must be bitwise-identical to the Triton path
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["packed", "decode", "varlen", "spec", "mixed"])
+def test_unsupported_activations_fall_back_with_fp32_state(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    pla_module = _requires_ppu_pla()
+    lengths = {"spec": [2, 2], "varlen": [1, 3]}.get(mode, [1, 1])
+    inp = _make_decode_inputs(
+        2,
+        activation_dtype=torch.bfloat16 if mode == "mixed" else torch.float32,
+        num_slots=5,
+        query_lens=lengths,
+    )
+    if mode == "mixed":
+        inp.v = inp.v.half()
+    run = _run_packed if mode == "packed" else _run_update
+    kwargs = {}
+    if mode == "spec":
+        kwargs["ssm_state_indices"] = torch.tensor(
+            [[1, 2], [3, 4]], dtype=torch.int32, device=DEVICE
+        )
+        kwargs["num_accepted_tokens"] = torch.tensor(
+            [1, 2], dtype=torch.int32, device=DEVICE
+        )
+
+    # The Triton oracle needs a contiguous slot table for each token.
+    reference_kwargs = kwargs.copy()
+    if mode == "varlen":
+        reference_kwargs["ssm_state_indices"] = inp.ssm_state_indices[:, None].repeat(
+            1, max(lengths)
+        )
+    elif mode == "spec":
+        slots = kwargs["ssm_state_indices"]
+        kwargs["ssm_state_indices"] = slots.T.contiguous().T
+
+    _force_triton(monkeypatch)
+    reference_state = inp.ssm_state.clone()
+    reference = run(inp, reference_state, **reference_kwargs)
+
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "auto")
+    state = inp.ssm_state.clone()
+    output = run(inp, state, **kwargs)
+
+    calls.k_last.assert_not_called()
+    calls.k_last_packed.assert_not_called()
+    torch.testing.assert_close(output, reference, atol=0, rtol=0)
+    torch.testing.assert_close(state, reference_state, atol=0, rtol=0)
+
+
 def test_update_falls_back_for_bf16_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     pla_module = _requires_ppu_pla()
     # The CUDA k_last kernel requires a float32 ssm state pool; a bf16 pool

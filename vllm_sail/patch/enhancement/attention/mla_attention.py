@@ -59,30 +59,20 @@ def _forward_impl_body(
         )
 
     if attn_metadata is None:
-        # During the profile run try to simulate to worse case output size
-        # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-        # since this can be large
         # PPU MODIFICATION: begin
-        # PPU FIXME: WA for deepseek dp + ep OOM on PPU, need investigate later.
+        # Keep the DP + EP workaround for oversized scratch allocations on
+        # PPU, but reserve the backend and ShardQ workspaces in either case.
         if not current_platform.is_ppu():
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
+            self.reserve_profile_memory(k_c_normed)
+        else:
+            self.impl.reserve_workspace()
+            if self.use_shardq and self.impl.dcp_world_size > 1:
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    reserve_dcp_shardq,
+                )
+
+                reserve_dcp_shardq(self, k_c_normed.device)
         # PPU MODIFICATION: end
-        self.impl.reserve_workspace()
-        if self.use_shardq and self.impl.dcp_world_size > 1:
-            from vllm.v1.attention.ops.dcp_shardq.context import (
-                reserve_dcp_shardq,
-            )
-
-            reserve_dcp_shardq(self, k_c_normed.device)
-
         # The zero fill is required when used with DP + EP
         # to ensure all ranks within a DP group compute the
         # same expert outputs.
@@ -91,6 +81,7 @@ def _forward_impl_body(
         return output.fill_(0)
 
     fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
+    deferred_rope_kv_cache = self._take_deferred_rope_kv_cache()
 
     num_actual_toks = attn_metadata.num_actual_tokens
     if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
@@ -111,6 +102,7 @@ def _forward_impl_body(
         # Opaque per-token byte formats stay as raw uint8
         "fp8_ds_mla",
         "nvfp4_ds_mla",
+        "nvfp4",
     ):
         kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
@@ -128,6 +120,10 @@ def _forward_impl_body(
         if not use_mha:
             num_mqa_tokens = q.size(0)
             num_mha_tokens = 0
+
+    assert deferred_rope_kv_cache is None or (
+        num_mha_tokens == 0 and mqa_q_prepared is None and q_dcp_replicated is None
+    ), "a deferred RoPE + KV-cache write needs a pure decode step"
 
     shardq = getattr(attn_metadata, "shardq", None)
     gathered_context = None if shardq is None else shardq.gathered_context
@@ -187,7 +183,15 @@ def _forward_impl_body(
             and gathered_context is None
         )
         mqa_output_slice = output[:num_mqa_tokens]
-        if mqa_q_prepared is not None:
+        if deferred_rope_kv_cache is not None:
+            mqa_q = self._prepare_mqa_query_with_rope_kv_cache(
+                q[:num_mqa_tokens],
+                k_c_normed[:num_mqa_tokens],
+                k_pe[:num_mqa_tokens],
+                kv_cache,
+                deferred_rope_kv_cache,
+            )
+        elif mqa_q_prepared is not None:
             mqa_q = mqa_q_prepared[:num_mqa_tokens]
         elif q_dcp_replicated is not None and gathered_context is None:
             mqa_q = self._prepare_mqa_query(
@@ -235,7 +239,7 @@ def _forward_impl_body(
             assert lse is not None
             assert self.dcp_manager is not None
             decode_metadata = attn_metadata.decode
-            if not use_mha and not self.use_pcp:
+            if not use_mha and not attn_metadata.pcp_partitioned:
                 seq_lens = cast(torch.Tensor, attn_metadata.seq_lens)  # type: ignore[attr-defined]
                 query_start_loc = attn_metadata.query_start_loc
             else:
@@ -333,7 +337,7 @@ def _forward_impl_body(
             raise ValueError(f"Unsupported quant_key: {quant_key}")
         return quant_output
 
-    if self.use_pcp and output_padded.shape[0] > num_actual_toks:
+    if attn_metadata.pcp_partitioned and output_padded.shape[0] > num_actual_toks:
         output_padded[num_actual_toks:].zero_()
     return output_padded
 
