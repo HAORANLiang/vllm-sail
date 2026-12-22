@@ -50,6 +50,8 @@ from vllm_sail import envs
 _REAL_FIND_SPEC = importlib.util.find_spec
 
 _SWITCH_NAMES = (
+    "VLLM_SAIL_L20_DECODE",
+    "VLLM_PPU_L20_DECODE",
     "VLLM_SAIL_FUSED_NORM_ROPE_ATTN",
     "VLLM_PPU_FUSED_NORM_ROPE_ATTN",
     "VLLM_SAIL_PPU_KV_MXFP8",

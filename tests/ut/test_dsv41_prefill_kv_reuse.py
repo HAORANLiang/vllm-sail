@@ -162,6 +162,7 @@ def prefill(gate, modules, monkeypatch, request):
         indices = Tensor((rows + decode, 2))
         indices.fill_(topk)
         layer = NS(
+            _head_split_prefill=False,
             compress_ratio=ratio,
             is_kv_source=source,
             compressed_cache_prefix=prefix,

@@ -129,3 +129,118 @@ def test_prefill_uses_final_slices(
             assert [(c[name].offset, c[name].shape[0]) for c in calls] == expected
     else:
         assert data.copies == scale.copies == expected
+
+
+@pytest.mark.parametrize(
+    "switch,nvfp4,ratio,heads,width,selected",
+    [
+        (1, 1, 1, 64, 288, list(range(20, 40))),
+        (0, 1, 1, 64, 288, []),
+        (1, 0, 1, 64, 288, []),
+        (1, 1, 2, 64, 288, []),
+        (1, 1, 1, 128, 288, []),
+        (1, 1, 1, 64, 528, []),
+    ],
+)
+def test_l20_decode_selection(
+    gate,  # noqa: F811
+    monkeypatch,
+    switch,
+    nvfp4,
+    ratio,
+    heads,
+    width,
+    selected,
+):
+    m = gate.module
+    monkeypatch.setenv("VLLM_SAIL_L20_DECODE", str(switch))
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(nvfp4))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=40))
+        )
+    )
+
+    def init(layer, config, layer_id):
+        layer.layer_id = layer_id
+        layer.compress_ratio = ratio
+        layer.padded_heads = heads
+        layer.compressed_bytes_per_token = width
+
+    reserved = []
+    monkeypatch.setattr(m.DeepseekV4MegaAttnAttention, "__init__", init)
+    monkeypatch.setattr(
+        m.DeepseekV4MegaAttnAttention,
+        "_reserve_prefill_workspace",
+        lambda layer, q: reserved.append(layer.layer_id),
+        raising=False,
+    )
+    layers = [m.PPUDeepseekV4MegaAttnAttention(config, i) for i in range(43)]
+    assert [layer.layer_id for layer in layers if layer._head_split_prefill] == selected
+    for layer in layers:
+        layer._reserve_prefill_workspace(None)
+    assert reserved == [i for i in range(43) if i not in selected]
+
+
+def test_l20_decode_mixed_batch(gate, modules, monkeypatch):  # noqa: F811
+    m = gate.module
+    monkeypatch.setenv("VLLM_SAIL_L20_DECODE", "0")
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    modules(
+        "vllm.forward_context",
+        get_forward_context=lambda: pytest.fail("decode metadata"),
+    )
+    for name in ("int32", "uint8", "float8_e4m3fn"):
+        monkeypatch.setattr(m.torch, name, name, raising=False)
+    layer = m.PPUDeepseekV4MegaAttnAttention()
+    layer._head_split_prefill = True
+    layer.compress_ratio = 1
+    layer.n_wv_group = 8
+    layer.scale = 0.125
+    layer.attn_sink = object()
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=object())
+    main = Buffer((8, 64, 528))
+    main.dtype = "uint8"
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=main)
+    layer._compressed_kv_cache = lambda: Buffer((16, 64, 288))
+    layer.topk_indices_buffer = Buffer((9, 512))
+    flash = SimpleNamespace(block_table=object(), block_size=64)
+    swa = SimpleNamespace(
+        num_decode_tokens=2,
+        num_prefill_tokens=5,
+        prefill_swa_indices=Buffer((5, 1, 128)),
+        prefill_swa_lens=[1, 2, 3, 127, 128],
+        token_to_req_indices=[0, 1, 2, 2, 2, 3, 3, -1, -1],
+        is_valid_token=[True] * 7 + [False] * 2,
+    )
+    extra_idx, extra_len = Buffer((5, 512)), [1, 2, 3, 512, 512]
+
+    def slots(topk, requests, table, block, valid):
+        assert topk.offset == 2 and topk.shape == (5, 512)
+        assert requests == [2, 2, 2, 3, 3] and valid == [True] * 5
+        assert table is flash.block_table and block == 64
+        return extra_idx, extra_len
+
+    def decode(**kw):
+        assert kw["q"].shape == (5, 64, 512)
+        assert kw["token_positions"].shape == (5,)
+        assert kw["topk_length"] is swa.prefill_swa_lens
+        assert kw["extra_indices_in_kvcache"] is extra_idx
+        assert kw["extra_topk_length"] is extra_len
+        assert kw["k_cache"] is main and kw["extra_k_cache"].shape[-1] == 288
+        return Buffer((5, 8, 4096)), Buffer((5, 8, 32)), None
+
+    modules(
+        "vllm.models.deepseek_v41.common.ops",
+        compute_global_topk_indices_and_lens=slots,
+    )
+    monkeypatch.setattr(m, "_fused_api", lambda: SimpleNamespace(decode=decode))
+    monkeypatch.setattr(
+        m,
+        "_token_slice",
+        lambda out, a, b: SimpleNamespace(data=out.data[a:b], scale=out.scale[a:b]),
+    )
+    out = SimpleNamespace(data=Buffer((9, 8, 4096)), scale=Buffer((9, 8, 32)))
+    layer._forward_prefill_mega(Buffer((7, 64, 512)), Buffer((7,)), flash, swa, out, 2)
+    assert out.data.copies == out.scale.copies == [(2, 5)]

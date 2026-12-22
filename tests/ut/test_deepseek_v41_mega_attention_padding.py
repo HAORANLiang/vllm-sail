@@ -118,6 +118,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     )
     modules(
         "vllm_sail.envs",
+        VLLM_SAIL_L20_DECODE=False,
         VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE=False,
         VLLM_SAIL_PPU_KV_NVFP4=False,
         VLLM_SAIL_PPU_KV_MXFP8=False,

@@ -6,6 +6,25 @@ metadata across layers with the same row lengths. This removes repeated
 split/combine calculation or output format. It applies when
 `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1` selects fused attention.
 
+## Paged prefill on the last 20 backbone layers
+
+For DeepSeek V4.1 Flash on M890, set these variables before starting the
+workers with `FLASHMLA_MEGA_ATTN_DSV41` and `--kv-cache-dtype nvfp4_ds_mla`.
+
+```bash
+export VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1
+export VLLM_SAIL_PPU_KV_MXFP8=1
+export VLLM_SAIL_PPU_KV_NVFP4=1
+export VLLM_SAIL_L20_DECODE=1
+```
+
+The H64, ratio-1 layers in the last 20 backbone layers (L20–39 for the
+40-layer model) read paged SWA and NVFP4 KV directly. Look for
+`L20 prefill: paged Decode HeadSplit` on the first eligible call. This path
+uses FlashMLA's decode entry independently of the decode metadata ABI.
+Set `VLLM_SAIL_L20_DECODE=0` (default) and restart to restore gathered
+prefill. Earlier layers, draft layers and ordinary decode are unchanged.
+
 ## Dependency and configuration
 
 This optimization requires FlashMLA **decode metadata ABI 1**. The companion

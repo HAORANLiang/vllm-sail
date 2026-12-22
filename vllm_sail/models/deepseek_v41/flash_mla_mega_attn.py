@@ -221,6 +221,10 @@ def _call_fused(entry: str, *, metadata_context=None, **kwargs):
     """
     try:
         api = _fused_api()
+        if entry == "paged_prefill":
+            # Prefill lengths and TopK rows differ from a mixed step's decode
+            # segment. Keep both decode-only schedule policies out of this call.
+            return api.decode(**kwargs)
         if entry == "decode" and ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT:
             from .fused_decode_metadata import decode_fp4_direct, fp4_direct_requested
 
@@ -541,6 +545,19 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # baseline V4.1 class hardcodes).
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
+        self._head_split_prefill = False
+        if ppu_envs.VLLM_SAIL_L20_DECODE and ppu_envs.VLLM_SAIL_PPU_KV_NVFP4:
+            config = args[0] if args else kwargs["vllm_config"]
+            hf = config.model_config.hf_config
+            depth = getattr(hf, "text_config", hf).num_hidden_layers
+            # An explicit cache dtype can override the NVFP4 environment flag.
+            # Draft layers start at depth and must retain their original path.
+            self._head_split_prefill = (
+                0 < depth - self.layer_id <= 20
+                and self.compress_ratio == 1
+                and self.padded_heads == 64
+                and self.compressed_bytes_per_token == 288
+            )
         if ppu_envs.VLLM_SAIL_PPU_KV_NVFP4:
             logger.info_once(
                 "[vllm_sail] NVFP4 compressed KV opted in (288B instead of "
@@ -820,6 +837,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         flashmla_metadata,
         swa_metadata,
         out: QuantizedActivation | None,
+        *,
+        paged_prefill: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Fused decode; return its buffers when the whole step can use them.
 
@@ -834,12 +853,47 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
         # here — a no-op when the inherited contract already supplies int32.
         positions_int32 = positions_int32.to(torch.int32)
-        extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
-            flashmla_metadata, swa_metadata
-        )
-        assert swa_metadata.decode_swa_indices is not None
         swa_kv_cache = self.swa_cache_layer.kv_cache
-        indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
+        if paged_prefill:
+            from vllm.models.deepseek_v41.common.ops import (
+                compute_global_topk_indices_and_lens,
+            )
+
+            assert flashmla_metadata is not None
+            assert self.topk_indices_buffer is not None
+            assert swa_metadata.token_to_req_indices is not None
+            assert swa_metadata.is_valid_token is not None
+            assert swa_metadata.prefill_swa_indices is not None
+            assert swa_metadata.prefill_swa_lens is not None
+            # SWA slots are already prefill-local, including bounded replay.
+            # TopK and request IDs span the decode-first batch and use the
+            # original, unsliced block table. Ignore any DP padding rows.
+            start = swa_metadata.num_decode_tokens
+            rows = slice(start, start + q.shape[0])
+            extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                self.topk_indices_buffer[rows],
+                swa_metadata.token_to_req_indices[rows],
+                flashmla_metadata.block_table,
+                flashmla_metadata.block_size,  # ratio 1
+                swa_metadata.is_valid_token[rows],
+            )
+            extra_cache = self._compressed_kv_cache().unsqueeze(-2)
+            indices = swa_metadata.prefill_swa_indices.view(q.shape[0], -1)
+            lengths = swa_metadata.prefill_swa_lens
+            # Newer FlashMLA wheels distinguish MXFP8 and integer records by dtype.
+            if swa_kv_cache.dtype == torch.uint8:
+                swa_kv_cache = swa_kv_cache.view(torch.float8_e4m3fn)
+            logger.info_once(
+                "[vllm_sail] L20 prefill: paged Decode HeadSplit "
+                "(H64, MXFP8 SWA, NVFP4 compressed KV)"
+            )
+        else:
+            extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
+                flashmla_metadata, swa_metadata
+            )
+            assert swa_metadata.decode_swa_indices is not None
+            indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
+            lengths = swa_metadata.decode_swa_lens
         extra_bytes = 0 if extra_cache is None else extra_cache.shape[-1]
         logger.info_once(
             "[vllm_sail] fused norm-rope DECODE invoked: s_q=%d h_q=%d "
@@ -866,8 +920,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                     expected,
                 )
         out_fp8, out_sf, _lse = _call_fused(
-            "decode",
-            metadata_context=(
+            "paged_prefill" if paged_prefill else "decode",
+            metadata_context=None
+            if paged_prefill
+            else (
                 get_forward_context(),
                 id(self),
                 self._decode_metadata_source_key(flashmla_metadata, swa_metadata),
@@ -886,7 +942,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             sm_scale=self.scale,
             d_v=_HEAD_DIM_V,
             attn_sink=self.attn_sink,
-            topk_length=swa_metadata.decode_swa_lens,
+            topk_length=lengths,
             extra_k_cache=extra_cache,
             extra_indices_in_kvcache=extra_idx,
             extra_topk_length=extra_len,
@@ -916,6 +972,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             swa_metadata.num_decodes,
         )
 
+    def _reserve_prefill_workspace(self, q: torch.Tensor) -> None:
+        if not self._head_split_prefill:
+            super()._reserve_prefill_workspace(q)
+
     def _forward_prefill_mega(
         self,
         q: torch.Tensor,
@@ -925,7 +985,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV into caller-owned token slices.
+        """Use paged Decode HeadSplit for eligible tail layers and BF16 gather elsewhere.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
         retained workspace and index combining). Compressed columns can be
@@ -933,6 +993,19 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         and are always refreshed. Only the kernel call and output handling are
         PPU-specific.
         """
+        if self._head_split_prefill:
+            n = swa_metadata.num_prefill_tokens
+            if n:
+                self._forward_decode_mega(
+                    q[:n],
+                    positions_int32[:n],
+                    flashmla_metadata,
+                    swa_metadata,
+                    _token_slice(out, token_base, token_base + n),
+                    paged_prefill=True,
+                )
+            return
+
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
