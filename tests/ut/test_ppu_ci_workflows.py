@@ -3900,11 +3900,13 @@ def test_recipe_retention_and_publication(
     if expected_error:
         status = "fail"
     public_summary = (public_dir / "summary.json").read_text()
-    reason = (
-        {"model_sanity": "micro_e2e_failed", "fast_sanity": "chat_probe_failed"}[tier]
-        if exit_code
-        else "not_applicable"
-    )
+    if exit_code:
+        reason = {
+            "model_sanity": "micro_e2e_failed",
+            "fast_sanity": "chat_probe_failed",
+        }[tier]
+    else:
+        reason = "private_retention_failed" if expected_error else "not_applicable"
     assert publish_result.stdout == (
         f"Recipe sanity: {status}\nretention: {retention}\nfailure_reason: {reason}\n"
     )
