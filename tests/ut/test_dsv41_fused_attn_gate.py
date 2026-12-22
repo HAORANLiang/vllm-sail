@@ -54,8 +54,6 @@ _SWITCH_NAMES = (
     "VLLM_PPU_PPU_KV_MXFP8",
     "VLLM_SAIL_PPU_KV_NVFP4",
     "VLLM_PPU_PPU_KV_NVFP4",
-    "VLLM_SAIL_L20_DECODE",
-    "VLLM_PPU_L20_DECODE",
     "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
     "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
 )
@@ -2610,63 +2608,88 @@ def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, act
 
 
 @pytest.mark.parametrize(
-    "depth,ratio,heads,nvfp4,enabled,expected",
+    "depth,sources,enabled,int8,expected",
     [
-        (40, 1, 64, True, False, ()),
-        (40, 1, 64, True, True, range(20, 40)),
-        (48, 1, 64, True, True, range(28, 48)),
-        (40, 2, 64, True, True, ()),
-        (40, 0, 64, True, True, ()),
-        (40, 1, 128, True, True, ()),
-        (40, 1, 64, False, True, ()),
+        (40, [2, 8, 14, 20], True, False, range(20, 40)),
+        (48, [2, 31, 14], True, False, range(31, 48)),
+        (40, [2, 8, 14, 20], False, False, ()),
+        (40, [2, 8, 14, 20], True, True, ()),
     ],
 )
-def test_head_split_prefill_backbone_layers(
-    gate, depth, ratio, heads, nvfp4, enabled, expected
+def test_replay_prefill_follows_model_and_current_batch(
+    modules, gate, depth, sources, enabled, int8, expected
 ):
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    parent = cls.__bases__[0]
-    init = parent.__init__
+    layers = [cls.__new__(cls) for _ in range(depth + 2)]  # include draft layers
+    for i, layer in enumerate(layers):
+        layer.swa_cache_layer = SimpleNamespace(prefix=f"swa.{i}")
+    replay = SimpleNamespace(replay_batch=None)
 
-    def init_layer(self, config, layer_id):
-        init(self, config)
-        self.layer_id = layer_id
-        self.padded_heads = heads
-        self.compress_ratio = ratio
+    class Base:
+        def __init__(self, *, vllm_config, prefix):
+            # The upstream model already resolved the source and rank support.
+            self.hf_to_vllm_mapper = SimpleNamespace(orig_to_new_regex={})
+            self.decoder_replay_layers = replay if enabled else None
+            model = SimpleNamespace(
+                decoder_replay_start=max(vllm_config.kv_source_layer_ids),
+                end_layer=depth,
+                layers=[SimpleNamespace(attn=layer) for layer in layers],
+            )
+            self.language_model = SimpleNamespace(model=model)
 
-    gate.monkeypatch.setattr(parent, "__init__", init_layer)
-    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(int(nvfp4)))
-    if enabled:
-        gate.monkeypatch.setenv("VLLM_SAIL_L20_DECODE", "1")
-    gate.set_wheel("api")
-    config = _config(tp=1, nested=True, sliding_window=128)
-    config.model_config.hf_config.text_config.num_hidden_layers = depth
-    # Include the MTP layers beyond the last backbone layer.
-    layers = [cls(config, i) for i in range(depth + 3)]
-    selected = [layer.layer_id for layer in layers if layer._head_split_prefill]
-    assert selected == list(expected)
-    reserved = []
-    gate.monkeypatch.setattr(
-        parent,
-        "_reserve_prefill_workspace",
-        lambda layer, q: reserved.append(layer.layer_id),
-        raising=False,
+    modules("vllm.model_executor.models.utils", WeightsMapper=SimpleNamespace)
+    modules("vllm.models.deepseek_v41.nvidia.vl_model", DeepseekV41ForCausalLM=Base)
+    modules(
+        "vllm_sail.models.deepseek_v41.config",
+        set_int8_w8a8=lambda value: None,
+        uses_int8_w8a8=lambda config: int8,
     )
-    for layer in layers:
-        layer._reserve_prefill_workspace(None)
-    assert reserved == [i for i in range(depth + 3) if i not in expected]
+    modules(
+        "vllm_sail.models.deepseek_v41.flash_mla_mega_attn",
+        PPUDeepseekV4MegaAttnAttention=cls,
+    )
+    wrapper = load_patch("vllm_sail/models/deepseek_v41/model.py")
+    wrapper.DeepseekV41ForCausalLM(
+        vllm_config=SimpleNamespace(kv_source_layer_ids=sources)
+    )
+    metadata = {layer.swa_cache_layer.prefix: object() for layer in layers}
+
+    def selected():
+        return [
+            i
+            for i, layer in enumerate(layers)
+            if layer._is_replay_prefill(metadata[layer.swa_cache_layer.prefix])
+        ]
+
+    assert selected() == []  # whole batch even with bounded replay configured
+    context = SimpleNamespace(attn_metadata=metadata)
+    replay.replay_batch = SimpleNamespace(forward_context=context)
+    assert selected() == list(expected)
+    # Outer-batch metadata must never be treated as the replay sub-batch.
+    assert not any(layer._is_replay_prefill(object()) for layer in layers)
+    context.attn_metadata = None  # warmup
+    assert selected() == []
+    replay.replay_batch = None
+    assert selected() == []
 
 
-def test_head_split_prefill_mixed_batch(packed_case, monkeypatch):
+@pytest.mark.parametrize(
+    "ratio,heads,record_bytes", [(1, 64, 288), (1, 128, 528), (0, 64, None)]
+)
+def test_replay_prefill_mixed_batch(
+    packed_case, monkeypatch, ratio, heads, record_bytes
+):
     case = packed_case
     layer = case.layer
-    layer._head_split_prefill = layer._nvfp4_kv = True
-    layer.compress_ratio = 1
-    layer.compressed_bytes_per_token = 288
+    layer._nvfp4_kv = record_bytes == 288
+    layer.n_wv_group = heads // 8
+    layer.compress_ratio = ratio
+    layer.compressed_bytes_per_token = record_bytes
     layer._use_int8_wo_a = lambda: False
-    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
-    layer._compressed_kv_cache = lambda: _PackedTensor((9, 64, 288))
-    layer.topk_indices_buffer = list(range(7))
+    layer.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=case.inputs[1])
+    if ratio:
+        layer._compressed_kv_cache = lambda: _PackedTensor((9, 64, record_bytes))
+        layer.topk_indices_buffer = list(range(7))
     # Two decode rows, three prefill rows across two requests, two DP pads.
     swa = SimpleNamespace(
         num_prefill_tokens=3,
@@ -2675,7 +2698,11 @@ def test_head_split_prefill_mixed_batch(packed_case, monkeypatch):
         token_to_req_indices=[0, 1, 2, 2, 3, -1, -1],
         is_valid_token=[True] * 5 + [False] * 2,
     )
-    flash = SimpleNamespace(block_table=object(), block_size=64)
+    context = SimpleNamespace(attn_metadata={"swa": swa})
+    layer._decoder_replay = SimpleNamespace(
+        replay_batch=SimpleNamespace(forward_context=context)
+    )
+    flash = SimpleNamespace(block_table=object(), block_size=64) if ratio else None
     extra_idx = _PackedTensor((3, 512), "int32")
     extra_len = [512, 512, 1]
 
@@ -2687,13 +2714,18 @@ def test_head_split_prefill_mixed_batch(packed_case, monkeypatch):
 
     def fused(entry, **kw):
         assert entry == "decode"
-        assert kw["q"].shape == (3, 64, 512)
+        assert kw["q"].shape == (3, heads, 512)
         assert kw["token_positions"].dtype == "int32"
         assert kw["indices_in_kvcache"].shape == (3, 128)
         assert kw["topk_length"] is swa.prefill_swa_lens
-        assert kw["extra_k_cache"].shape == (9, 64, 1, 288)
-        assert kw["extra_indices_in_kvcache"] is extra_idx
-        assert kw["extra_topk_length"] is extra_len
+        if ratio:
+            assert kw["extra_k_cache"].shape == (9, 64, 1, record_bytes)
+            assert kw["extra_indices_in_kvcache"] is extra_idx
+            assert kw["extra_topk_length"] is extra_len
+        else:
+            assert kw["extra_k_cache"] is None
+            assert kw["extra_indices_in_kvcache"] is None
+            assert kw["extra_topk_length"] is None
         return "data", "scale", None
 
     class PaddedRows(_PackedTensor):
@@ -2706,7 +2738,7 @@ def test_head_split_prefill_mixed_batch(packed_case, monkeypatch):
     monkeypatch.setattr(case.module, "_call_fused", fused)
     monkeypatch.setattr(case.module, "_token_slice", lambda *args: args)
     layer._store_attn_output = lambda *args: stored.append(args)
-    q = PaddedRows((5, 64, 512), "bfloat16")
+    q = PaddedRows((5, heads, 512), "bfloat16")
     positions = PaddedRows((5,), "int64")
     layer._forward_prefill_mega(q, positions, flash, swa, "out", 2)
     assert stored == [(("out", 2, 5), "data", "scale")]
