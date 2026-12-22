@@ -244,3 +244,64 @@ def test_l20_decode_mixed_batch(gate, modules, monkeypatch):  # noqa: F811
     out = SimpleNamespace(data=Buffer((9, 8, 4096)), scale=Buffer((9, 8, 32)))
     layer._forward_prefill_mega(Buffer((7, 64, 512)), Buffer((7,)), flash, swa, out, 2)
     assert out.data.copies == out.scale.copies == [(2, 5)]
+
+
+def test_l20_paged_prefill_projects_directly(gate, modules, monkeypatch):  # noqa: F811
+    """One paged call feeds WO-A even when gather would need multiple chunks."""
+    m = gate.module
+    monkeypatch.setenv("VLLM_SAIL_L20_DECODE", "0")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    monkeypatch.setattr(m.torch, "Tensor", Buffer)
+    for name in ("int32", "uint8", "float8_e4m3fn"):
+        monkeypatch.setattr(m.torch, name, name, raising=False)
+    layer = m.PPUDeepseekV4MegaAttnAttention()
+    layer._head_split_prefill = layer._uses_channelwise_o_proj = True
+    layer.padded_heads, layer.n_wv_group, layer.compress_ratio = 64, 8, 1
+    layer.scale = 0.125
+    layer.attn_sink = object()
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=object())
+    cache = Buffer((8, 64, 528))
+    cache.dtype = "uint8"
+    layer.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=cache)
+    layer.compressed_cache_prefix = "compressed"
+    layer._compressed_kv_cache = lambda: Buffer((16, 64, 288))
+    layer.topk_indices_buffer = Buffer((7, 512))
+    swa = SimpleNamespace(
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=2,
+        num_prefill_tokens=7,
+        prefill_swa_indices=Buffer((7, 1, 128)),
+        prefill_swa_lens=[1] * 7,
+        token_to_req_indices=[0] * 3 + [1] * 4,
+        is_valid_token=[True] * 7,
+        get_prefill_chunk_plan=lambda **kw: pytest.fail("unneeded gather plan"),
+    )
+    ctx = SimpleNamespace(
+        attn_metadata={
+            "swa": swa,
+            "compressed": SimpleNamespace(block_table=object(), block_size=64),
+        }
+    )
+    modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    modules(
+        "vllm.models.deepseek_v41.common.ops",
+        compute_global_topk_indices_and_lens=lambda *a: (Buffer((7, 512)), [1] * 7),
+    )
+    fp8, scales, out = Buffer((7, 8, 4096)), Buffer((7, 8, 1)), Buffer((7, 8, 1024))
+    calls = []
+
+    def decode(**kwargs):
+        assert kwargs["num_per_channels"] == 4096
+        assert kwargs["q"].shape == (7, 64, 512)
+        return fp8, scales, None
+
+    def project(data, scale, dest):
+        assert data is fp8 and scale is scales
+        assert dest.owner is out and dest.shape == out.shape
+        calls.append("project")
+
+    monkeypatch.setattr(m, "_fused_api", lambda: SimpleNamespace(decode=decode))
+    layer._channelwise_wo_a_into = project
+    layer.forward_mqa(Buffer((7, 64, 512)), None, Buffer((7,)), out)
+    assert calls == ["project"]

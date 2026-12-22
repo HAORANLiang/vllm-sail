@@ -68,7 +68,8 @@ def _case(tokens, per_token):
 
 
 def _step(layer, q, positions, swa, *, copy):
-    out = layer._alloc_attn_out(q.shape[0], q)
+    # Exercise the retained quantized-pair interface and its output ABI.
+    out = layer._alloc_attn_out(q.shape[0], q, project=False)
     if copy:
         layer._forward_decode_mega(q, positions, None, swa, out)
     else:
@@ -181,7 +182,7 @@ def test_decode_removes_80_output_copies(monkeypatch):
                 activities=[torch.profiler.ProfilerActivity.CPU]
             ) as profile:
                 for _ in range(40):
-                    out = layer._alloc_attn_out(q.shape[0], q)
+                    out = layer._alloc_attn_out(q.shape[0], q, project=not copy)
                     if copy:
                         layer._forward_decode_mega(q, positions, None, swa, out)
                     else:

@@ -11,6 +11,10 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 
 * kernel entry points come from ``flash_mla`` (lazy import; a baseline wheel
   without the fused API never breaks module import or the selector);
+* channelwise FP8 WO-A consumes FlashMLA's returned data and scales inside
+  attention for pure decode and single-chunk prefill. Mixed or multi-chunk
+  steps assemble the pair before one WO-A. The caller owns the BF16 result
+  across graph breaks. The other projection modes retain the pair interface;
 * the PPU API allocates and *returns* ``(out_fp8, out_sf, ...)`` instead of
   writing in place into caller-provided buffers. Unpadded, decode-only steps
   hand those tensors directly to ``wo_a`` in eager execution and full CUDA
@@ -105,8 +109,9 @@ discard the precision the arm exists to keep). The switch is read live, so an
 A/B run flips only the environment variable on one code tree and one wheel.
 
 On M890 with channelwise DeepGEMM FP8 einsum available, a loaded per-channel FP8
-``wo_a`` automatically selects the per-token format. DeepGEMM consumes
-both operands and their FP32 scales directly.
+``wo_a`` automatically selects the per-token format and projects inside attention.
+The BF16 result has a stable address across graph breaks. WO-B runs once over
+the full batch, including any zeroed DP padding.
 
 Selection is gated by ``fused_gate`` (env switch, KV-record switch, platform,
 capability, the opt-in NVFP4 and per-token-scale capability checks, the NVFP4
@@ -210,6 +215,14 @@ def _output_scale_args(channelwise_o_proj: bool = False) -> dict:
         "round_sf": True,
         "use_packed_ue8m0": True,
     }
+
+
+def _prefill_plan(swa, ratio: int, chunk_size: int):
+    return swa.get_prefill_chunk_plan(
+        compress_ratio=ratio,
+        prefill_chunk_size=chunk_size,
+        has_compressed=ratio != 0,
+    )
 
 
 def _call_fused(entry: str, *, metadata_context=None, **kwargs):
@@ -465,9 +478,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         q: torch.Tensor,
         kv: torch.Tensor,
         positions: torch.Tensor,
-        output: QuantizedActivation,
+        output: torch.Tensor | QuantizedActivation,
     ) -> None:
-        """Reuse whole decode outputs, otherwise fill the caller's buffers.
+        """Fill the step's BF16 WO-A result or its quantized attention pair.
 
         PR#355 zeroed the DP-synchronized padding tail on the non-mega
         FlashMLA path (vllm_sail/models/deepseek_v41/flashmla.py), but this
@@ -482,6 +495,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         (hggcErrorLaunchFailure). Clear both the data and the scale tail
         here, mirroring PR#355 for the QuantizedActivation layout.
         """
+        if isinstance(output, torch.Tensor):
+            self._forward_projected_mqa(q, kv, positions, output)
+            return
         from vllm.forward_context import get_forward_context
 
         context = get_forward_context()
@@ -520,6 +536,55 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 num_tokens = swa.num_decode_tokens + swa.num_prefill_tokens
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
+
+    def _forward_projected_mqa(self, q, kv, positions, output: torch.Tensor) -> None:
+        """Keep the WO-A result, not FlashMLA's temporary pair, live across graph breaks."""
+        from vllm.forward_context import get_forward_context
+
+        metadata = get_forward_context().attn_metadata
+        if metadata is None:
+            self._reserve_prefill_workspace(q)
+            output.zero_()
+            return
+        assert isinstance(metadata, dict) and q.shape[1] == self.padded_heads
+        swa = metadata[self.swa_cache_layer.prefix]
+        n = swa.num_decode_tokens
+        end = n + swa.num_prefill_tokens
+        assert 0 <= n <= end <= min(q.shape[0], output.shape[0])
+        if end < output.shape[0]:
+            output[end:].zero_()
+        if not end:
+            return
+        live = output[:end]
+        # Keep this decision inside the eager break: replay may change the
+        # number of segments without changing the captured WO-B address.
+        # HeadSplit reads all paged prefill rows in one call, independent
+        # of the gather chunk plan. Only mixed batches need a shared pair.
+        if swa.num_prefills and (
+            n
+            or (
+                not self._head_split_prefill
+                and len(
+                    _prefill_plan(swa, self.compress_ratio, self.PREFILL_CHUNK_SIZE)
+                )
+                > 1
+            )
+        ):
+            pair = self._alloc_attn_out(end, q, project=False)
+            super().forward_mqa(q, kv, positions, pair)
+            self._channelwise_wo_a_into(pair.data, pair.scale, live)
+            return
+        compressed = (
+            metadata.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None
+        )
+        if n:
+            self._forward_decode_mega(q[:n], positions[:n], compressed, swa, live)
+        else:
+            self._forward_prefill_mega(
+                q[:end], positions[:end], compressed, swa, live, 0
+            )
 
     @staticmethod
     def _can_rebind_decode_output(context) -> bool:
@@ -593,10 +658,35 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             return "nvfp4_ds_mla"
         return "fp8_ds_mla"
 
+    def _channelwise_wo_a_into(self, data, scale, out) -> None:
+        """Project live heads only. Token slices of the BF16 result are contiguous."""
+        groups, rank = self.n_local_groups, self.o_lora_rank
+        dim = _PER_TOKEN_SCALE_GROUP
+        rows = out.shape[0]
+        if (
+            data.dtype != torch.float8_e4m3fn
+            or data.shape != (rows, self.n_wv_group, dim)
+            or scale.dtype != torch.float32
+            or scale.shape != (rows, self.n_wv_group, 1)
+            or out.dtype != torch.bfloat16
+            or out.shape != (rows, groups, rank)
+        ):
+            raise AssertionError("invalid FP8 attention or BF16 WO-A output layout")
+        if rows:
+            torch.ops.vllm.deepseek_v4_fp8_channel_einsum(
+                data[:, :groups],
+                scale[:, :groups],
+                self.wo_a.weight.view(groups, rank, dim),
+                self.wo_a.weight_scale.reshape(groups, rank, 1),
+                out,
+                "bhr,hdr->bhd",
+                [1, 1, dim],
+            )
+
     def _alloc_attn_out(
-        self, num_tokens: int, hidden_states: torch.Tensor
-    ) -> QuantizedActivation:
-        """Allocate the step buffer pair matching the selected PR#59 arm.
+        self, num_tokens: int, hidden_states: torch.Tensor, *, project: bool = True
+    ) -> torch.Tensor | QuantizedActivation:
+        """Allocate a stable BF16 WO-A result or a quantized attention pair.
 
         The default arm keeps upstream's MN-major int32 packed-UE8M0 buffer
         unchanged. The per-token arm needs a contiguous float32
@@ -607,6 +697,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         than this class's ``_o_proj`` fails loudly instead of misreading the
         scale as packed UE8M0.
         """
+        if project and self._uses_channelwise_o_proj:
+            return torch.empty(
+                (num_tokens, self.n_local_groups, self.o_lora_rank),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
         out = alloc_mega_attn_output(num_tokens, self.n_wv_group, hidden_states.device)
         if not _per_token_scale(self._uses_channelwise_o_proj):
             return out
@@ -644,11 +740,18 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         from vllm_sail.utils.deep_gemm import has_fp8_einsum
 
         self._uses_channelwise_o_proj = has_fp8_einsum()
+        if self._uses_channelwise_o_proj:
+            logger.info_once(
+                "[vllm_sail] channelwise FP8 WO-A inside MegaAttention enabled"
+            )
 
     def _o_proj(
-        self, attn_out: QuantizedActivation, positions: torch.Tensor
+        self, attn_out: torch.Tensor | QuantizedActivation, positions: torch.Tensor
     ) -> torch.Tensor:
         """Project the already rotated FlashMLA output through wo_a and wo_b."""
+        if isinstance(attn_out, torch.Tensor):
+            # WO-B and its TP communication still run once per step.
+            return self._wo_b_proj(attn_out.flatten(1))
         weight = self.wo_a.weight
         weight_scale = getattr(self.wo_a, "weight_scale", None)
         channelwise = self._uses_channelwise_o_proj
@@ -768,15 +871,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 dtype=torch.bfloat16,
                 device=data.device,
             )
-            torch.ops.vllm.deepseek_v4_fp8_channel_einsum(
-                data[:, :groups],
-                scale[:, :groups],
-                weight.view(groups, self.o_lora_rank, dim),
-                weight_scale.reshape(groups, self.o_lora_rank, 1),
-                z,
-                "bhr,hdr->bhd",
-                [1, 1, dim],
-            )
+            self._channelwise_wo_a_into(data, scale, z)
             return self._wo_b_proj(z.flatten(1))
 
         if weight.element_size() == 1:
@@ -836,7 +931,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         positions_int32: torch.Tensor,
         flashmla_metadata,
         swa_metadata,
-        out: QuantizedActivation | None,
+        out: torch.Tensor | QuantizedActivation | None,
         *,
         paged_prefill: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -949,6 +1044,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         )
         if out is None:
             return out_fp8, out_sf
+        if isinstance(out, torch.Tensor):
+            self._channelwise_wo_a_into(out_fp8, out_sf, out)
+            return
         # A segment of a mixed/padded step or an eager graph break must fill
         # the shared step buffer. Strides may differ per alignment; copy_
         # handles that element-wise.
@@ -985,7 +1083,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Use paged Decode HeadSplit for eligible tail layers and BF16 gather elsewhere.
+        """Write WO-A or FP8 output via paged HeadSplit or chunked BF16 gather.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
         retained workspace and index combining). Compressed columns can be
@@ -996,12 +1094,18 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         if self._head_split_prefill:
             n = swa_metadata.num_prefill_tokens
             if n:
+                stop = token_base + n
+                dest = (
+                    out[token_base:stop]
+                    if isinstance(out, torch.Tensor)
+                    else _token_slice(out, token_base, stop)
+                )
                 self._forward_decode_mega(
                     q[:n],
                     positions_int32[:n],
                     flashmla_metadata,
                     swa_metadata,
-                    _token_slice(out, token_base, token_base + n),
+                    dest,
                     paged_prefill=True,
                 )
             return
@@ -1026,14 +1130,15 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             : swa_metadata.num_prefill_tokens
         ]
         top_k = 0 if swa_only else topk_indices.shape[-1]
-        chunk_plan = swa_metadata.get_prefill_chunk_plan(
-            compress_ratio=self.compress_ratio,
-            prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
-            has_compressed=not swa_only,
+        chunk_plan = _prefill_plan(
+            swa_metadata, self.compress_ratio, self.PREFILL_CHUNK_SIZE
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
-        writes_output = getattr(_fused_api(), "PREFILL_OUTPUT_ABI", None) == 1
-        if not writes_output:
+        project = isinstance(out, torch.Tensor)
+        writes_output = (
+            not project and getattr(_fused_api(), "PREFILL_OUTPUT_ABI", None) == 1
+        )
+        if not project and not writes_output:
             logger.info_once(
                 "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
                 "prefill retains output copies. Install a FlashMLA wheel with "
@@ -1129,7 +1234,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 chunk_n,
                 out=(idx_ws[: qe - qs], lens_ws[: qe - qs]),
             )
-            chunk_out = _token_slice(out, token_base + qs, token_base + qe)
+            start, stop = token_base + qs, token_base + qe
+            chunk_out = out[start:stop] if project else _token_slice(out, start, stop)
             logger.info_once(
                 "[vllm_sail] fused norm-rope PREFILL invoked: s_q=%d h_q=%d "
                 "topk=%d extra_topk=%d kv_bytes=%d",
@@ -1166,6 +1272,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             # _token_slice wrapper. Every chunk owns a disjoint row range;
             # mixed decode rows and DP padding are left to forward_mqa. This
             # also preserves the addresses captured by a later graph segment.
-            if not writes_output:
+            if project:
+                self._channelwise_wo_a_into(out_fp8, out_sf, chunk_out)
+            elif not writes_output:
                 chunk_out.data.copy_(out_fp8)
                 chunk_out.scale.copy_(out_sf)
