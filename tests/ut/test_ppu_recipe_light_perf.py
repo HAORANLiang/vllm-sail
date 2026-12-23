@@ -1310,7 +1310,16 @@ def test_nightly_selection(
     }
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert values["light_perf_models"] == (POLICY.stem if light_perf else "")
+    if light_perf:
+        jobs = json.loads(values["light_perf_matrix"])["include"]
+        slugs = list(dict.fromkeys(Path(job["policy_path"]).stem for job in jobs))
+        assert values["light_perf_models"] == ",".join(slugs)
+        if models.startswith("light_perf:"):
+            assert slugs == [models.removeprefix("light_perf:")]
+        else:
+            assert POLICY.stem in slugs
+    else:
+        assert values["light_perf_models"] == ""
     assert bool(values.get("light_perf_keys")) == light_perf
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"

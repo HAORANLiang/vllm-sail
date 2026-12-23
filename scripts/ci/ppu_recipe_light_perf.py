@@ -342,7 +342,27 @@ def baseline_chip(resolved, devices):
 
 
 def verify_checkpoint_precision(resolved, checkpoint):
-    """Check the V4.1 export and return its SWA prefix replay window."""
+    """Check the mounted export and return its bounded prefix replay window."""
+    if resolved["model_id"] == "zai-org/GLM-5.3-Flash":
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        if (
+            resolved["precision"] != "mxfp4"
+            or config.get("model_type") != "glm5_next"
+            or quant.get("quant_method") != "mxfp4"
+            or not quant.get("fp8_channelwise_layers")
+            or text.get("index_kpool") != 4
+            or text.get("index_topk") != 2048
+            or (text.get("layer_types") or []).count("linear_attention") != 34
+            or (text.get("layer_types") or []).count("deepseek_sparse_attention") != 11
+        ):
+            raise ValueError(
+                "Expected a GLM-5.3-Flash MXFP4-FP8 checkpoint with KDA and K-pool"
+            )
+        return 0
     if resolved["model_id"] != "deepseek-ai/DeepSeek-V4.1-Flash":
         return 0
     from vllm_sail.models.deepseek_v41.config import is_w8a8_int8_export

@@ -2520,6 +2520,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "",
         ),
         ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
+        ("workflow_dispatch", "light_perf:glm-5.3-flash", "true", None, ""),
         (
             "workflow_dispatch",
             "light_perf:typo",
@@ -2652,23 +2653,31 @@ def test_accuracy_nightly_routes_selected_models(
     assert (
         light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
-    expect_light_perf = (
-        full_selection or models.strip() == "light_perf:deepseek-v4.1-flash"
-    )
+    selected_perf = models.strip().removeprefix("light_perf:")
+    expect_light_perf = full_selection or models.strip().startswith("light_perf:")
     assert bool(expression(light_perf["if"], context)) == expect_light_perf
     assert (
         bool(expression(light_perf["if"], {**context, "inputs.notify": False}))
         == expect_light_perf
     )
-    assert values.get("light_perf_models", "") == (
-        "deepseek-v4.1-flash" if expect_light_perf else ""
-    )
-    keys = []
+    policies, keys = [], []
     if expect_light_perf:
-        policy = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-        presets = yaml.safe_load(policy.read_text())["tiers"]["light_perf"]["presets"]
-        modes = dict.fromkeys(name.partition("_")[0].lower() for name in presets)
-        keys = [f"{policy.stem}-{mode}" for mode in modes]
+        for path in sorted((ROOT / "tests/ppu/policy/models").glob("*.yaml")):
+            if not full_selection and path.stem != selected_perf:
+                continue
+            policy = yaml.safe_load(path.read_text())
+            perf = policy["tiers"].get("light_perf")
+            if not perf or policy["hardware"] != "zhenwu_m890":
+                continue
+            policies.append(path.stem)
+            presets = perf["presets"]
+            if perf.get("group_by_topology"):
+                presets = dict.fromkeys(name.partition("_")[0] for name in presets)
+            keys.extend(
+                f"{path.stem}-{name.lower().replace('_', '-')}" for name in presets
+            )
+        assert policies
+    assert values.get("light_perf_models", "") == ",".join(policies)
     assert values.get("light_perf_keys", "") == ",".join(keys)
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]

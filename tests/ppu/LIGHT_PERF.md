@@ -12,8 +12,9 @@ selects an ordered list of flat presets in `tiers.light_perf.presets`.
 Scheduled runs discover eligible M890 policies when Recipe CI is enabled.
 Each preset has its own baseline and verdict. V4.1 enables
 `tiers.light_perf.group_by_topology: true` so its 12 presets run in two
-jobs, one per topology. At most two jobs run concurrently. Each job
-downloads, verifies and installs the wheels once.
+jobs, one per topology. The M890 Light Perf matrix permits up to eight
+concurrent jobs across models. Each job requests its own device count
+and downloads, verifies and installs the wheels once.
 
 ## Design the cases
 
@@ -99,6 +100,28 @@ Verify needs a separate speculative configuration. In each job the runner
 starts the engines sequentially. A failure affects all presets sharing
 the failed invocation. Other launches retain their own verdicts.
 
+### GLM-5.3-Flash on Zhenwu M890
+
+The [GLM recipe](../../recipes/models/zai-org/GLM-5.3-Flash.yaml) uses the
+default MXFP4-FP8 export with BF16 MLA KV and 256-token blocks. Select
+`light_perf:glm-5.3-flash`. TP2 uses two devices and three launches
+(prefill, other non-speculative cases, MTP2 verification). DP8+EP uses
+eight devices and two launches (ordinary forward, MTP2 verification).
+
+* At 128K, TP2 covers batch sizes 1 and 8 for decode, mixed and verify.
+  BS32 exceeds the KV block budget. DEP8 keeps all three batch sizes.
+  Reserve space for state snapshots by using 0.90 memory utilization for
+  DEP verification and 0.95 for the other DEP scenarios.
+* Compare 2,048 and 4,096 fresh tokens around the sparse indexer's short
+  prefill limit. The TP sweep continues to 16K and 32K. DEP redistributes
+  1,024 new tokens per rank over one, two and four requests.
+* Aligned 32K and 128K histories always start at the same phase of the
+  four-token K-pool. `1@32772` fills a pool, and `3@32773:2` verifies
+  three tokens across a pool boundary. Run both on each topology.
+* Synthetic prefix hits use a 256-token suffix. Continuations use 1,024
+  tokens on TP and 512 per rank on DEP. Without bounded replay, changing
+  just the `c` suffix would repeat the same forward computation.
+
 ## Measure capacity and promote baselines
 
 Manually dispatch **PPU accuracy nightly** on the same-repository development
@@ -119,8 +142,9 @@ both modes. Changing engine limits or grouping can change the medians.
    command, image, checkpoint and devices. For grouped jobs, inspect
    `commands.json` under `groups` for the actual launches. Compare
    `measurement.json` with the raw `forward.json` under the same
-   `presets.<preset>` key. Each case needs the requested shape, eight finite
-   rank results, `target_only`, 100 rank-max timing samples and CV ≤ 35%.
+   `presets.<preset>` key. Each case needs the requested shape, one finite
+   rank result per allocated device, `target_only`, 100 rank-max timing
+   samples and CV ≤ 35%.
    Compute CV across all 100 timings as the population standard deviation
    divided by the mean. The log reports the spread of five group medians
    separately.
