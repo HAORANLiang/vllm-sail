@@ -47,9 +47,18 @@ the per-rank count by eight when naming a case. For example,
 
 ## Configure and check the recipe
 
-1. Choose supported scenarios for the model. Use `TP_` for pure tensor
-   parallelism and `DEP_` for one device per DP rank with expert parallelism
-   and `deepep_low_latency`. Remove any inherited TP setting for DEP.
+1. Choose supported scenarios for the model and prefix each preset name
+   with its parallel topology. All three run on a single node.
+
+   | Prefix | Required parallelism | Batch size in the case name |
+   | --- | --- | --- |
+   | `TP_` | One tensor parallel group of at least two devices, EP disabled | Request count |
+   | `TEP_` | One tensor parallel group of at least two devices with `--enable-expert-parallel`, DP=1 | Request count |
+   | `DEP_` | One device per DP rank with EP and `deepep_low_latency` | Request count × DP size |
+
+   For example, `TEP_decode_only` with TP8+EP8 and
+   `decode_bs8_ctx32k=8*1@32769` processes eight requests across the node.
+   For DEP, remove any inherited TP setting and any TP-only MoE backend.
    Check the model's own tokenizer, quantization, expert backend and speculative
    mode. V4.1 uses DSpark only in verify. Disable chat and reasoning parsers.
 2. Set `--max-model-len` for the longest total KV length and model-specific

@@ -899,7 +899,7 @@ def _grouped_summary(private, report, expected, capture):
     for preset, names in expected.items():
         if (
             not re.fullmatch(
-                r"(TP|DEP)_(prefill_only|decode_only|mixed|cached|chunked|verify)",
+                r"(TP|TEP|DEP)_(prefill_only|decode_only|mixed|cached|chunked|verify)",
                 preset,
             )
             or not isinstance(names, list)
