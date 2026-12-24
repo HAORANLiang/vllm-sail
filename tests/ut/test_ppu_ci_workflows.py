@@ -2519,6 +2519,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "glm-5.3,deepseek-v4-flash",
             "",
         ),
+        ("workflow_dispatch", "light_perf:minimax-m3.1-flash", "true", None, ""),
         ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
         ("workflow_dispatch", "light_perf:glm-5.3-flash", "true", None, ""),
         (

@@ -23,8 +23,10 @@ def check_flash_matrix(
     dep_budget,
     cached,
     boundaries,
+    tp_prefill=(2048, 4096, 16384, 32768),
     dep_utilization=0.90,
     excluded_128k=frozenset(),
+    tp_prefill_utilization=0.90,
 ):
     """Check the actual policy, full commands, and reuse across compatible presets."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts/ci"))
@@ -70,6 +72,9 @@ def check_flash_matrix(
                 assert opts["--moe-backend"] == "deep_gemm_mega_moe"
                 assert "--no-enable-eplb" in opts
 
+            tp_utilization = (
+                tp_prefill_utilization if scenario == "prefill_only" else 0.90
+            )
             verify = scenario == "verify"
             assert ("--exclude-drafter" in opts) == verify
             assert ("--speculative-config" in opts) == verify
@@ -81,7 +86,7 @@ def check_flash_matrix(
             elif dep:
                 budget = (dep_budget, 17)
             elif scenario == "prefill_only":
-                budget = (32768, 1)
+                budget = (max(tp_prefill), 1)
             else:
                 budget = (4096, 33)
             assert (
@@ -89,16 +94,18 @@ def check_flash_matrix(
                 int(opts["--max-num-seqs"]),
             ) == budget
             assert int(opts["--max-model-len"]) == (
-                33024 if not dep and scenario == "prefill_only" else 132352
+                max(tp_prefill) + 256
+                if not dep and scenario == "prefill_only"
+                else 132352
             )
             assert float(opts["--gpu-memory-utilization"]) == (
-                dep_utilization if dep and not verify else 0.90
+                dep_utilization if dep and not verify else tp_utilization
             )
             cases = {
                 k: v.split("=", 1)[1]
                 for k, v in recipe.light_perf_cases(resolved).items()
             }
-            expected = _shapes(scenario, dp, drafts, cached, dep_budget)
+            expected = _shapes(scenario, dp, drafts, cached, dep_budget, tp_prefill)
             expected.update(boundaries(dp).get(scenario, {}))
             # Keep every case except explicitly qualified 128K capacity exclusions.
             for preset, case in excluded_128k:
@@ -133,10 +140,10 @@ def check_flash_matrix(
     assert capture == selector.build_recipe_matrix(slug, "light_perf")["include"]
 
 
-def _shapes(scenario, dp, drafts, cached, dep_budget):
+def _shapes(scenario, dp, drafts, cached, dep_budget, tp_prefill):
     if scenario == "prefill_only":
         if dp == 1:
-            return {f"prefill_bs1_q{q}": str(q) for q in (2048, 4096, 16384, 32768)}
+            return {f"prefill_bs1_q{q}": str(q) for q in tp_prefill}
         return {
             f"prefill_bs{dp * n}_q{dep_budget // n}": (f"{n}*" if n > 1 else "")
             + str(dep_budget // n)

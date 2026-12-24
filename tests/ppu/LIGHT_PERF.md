@@ -131,6 +131,39 @@ eight devices and two launches (ordinary forward, MTP2 verification).
   tokens on TP and 512 per rank on DEP. Without bounded replay, changing
   just the `c` suffix would repeat the same forward computation.
 
+### MiniMax-M3.1-Flash on Zhenwu M890
+
+Select `light_perf:minimax-m3.1-flash` for the
+[FP8 recipe](../../recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml).
+TEP8 uses TP8 with EP across the same group and channelwise FP8 MegaMoE.
+Keep EPLB off. DEP8 removes the MegaMoE override and uses DeepEP low
+latency. Both use FP8 KV with 128-token pages.
+
+* For decode, mixed and verify at 128K, TEP8 covers batch sizes 1 and 8.
+  DEP8 covers global batch sizes 8 and 32. The largest batches exceed
+  the KV block budget at 128K and remain in the 32K sweep.
+* TEP compares 2K (16 sparse blocks), 4K, 16K, 32K, 64K and 100K fresh
+  tokens. Only the prefill engine reserves the larger MegaMoE workspace.
+  Set its memory utilization to 0.70 to leave room for the FP32 output
+  comparisons in `bench forward`. Other MiniMax presets retain 0.90.
+  On DEP, split 1,024 and 2,048 tokens per rank over one, two or four
+  requests. This gives two fixed-work sweeps at global BS 8, 16 and 32.
+* Use cached suffixes of 32 and 256 tokens after both 32K and 128K.
+  The extra 33-token suffix at 32K probes the MSA planner's short-query
+  boundary. Check the selected backend during qualification. Use 1,024-token
+  chunks on TEP and 512-token chunks per rank on DEP.
+* DSpark verification processes eight target tokens per request.
+  `8@32900:7` starts four slots before the end of a page. Check both
+  topologies for cross-page writes. Sparse selection still requires
+  storage for historical KV and index keys.
+
+The two eight-device jobs need three launches on
+TEP (prefill, other non-speculative cases, verify) and two on DEP (ordinary
+forward, verify). Track queue time separately from device time. Include
+environment setup, engine initialization and timed forward passes in the
+resource comparison. Compute device-hours from the allocation duration
+and the job's device count.
+
 ## Measure capacity and promote baselines
 
 Manually dispatch **PPU accuracy nightly** on the same-repository development
@@ -177,3 +210,27 @@ both modes. Changing engine limits or grouping can change the medians.
    must pass with the final engine grouping before promotion. A missing baseline, a
    case mismatch, OOM, timeout, CV over 35% or median more than 5% above
    baseline fails the gate. Ordinary Nightly never drops cases automatically.
+
+## Nightly resources
+
+| M890 model | Jobs | Devices per job | Engine launches |
+| --- | ---: | --- | ---: |
+| DeepSeek-V4.1-Flash | 2 | TP8, DEP8 | 3 + 2 |
+| GLM-5.3-Flash | 2 | TP2, DEP8 | 3 + 2 |
+| MiniMax-M3.1-Flash | 2 | TEP8, DEP8 | 3 + 2 |
+
+With these three policies enabled, `recipe:all` selects six jobs with
+15 engine launches. Running all six jobs at once requires 42 M890 devices.
+Count the current cases in the grouped jobs using Nightly's selector.
+
+```bash
+PYTHONPATH=scripts/ci python3 - <<'PY'
+import json
+from ppu_e2e_select import build_recipe_matrix
+
+for job in build_recipe_matrix("", "light_perf")["include"]:
+    if "preset_cases" in job:
+        presets = json.loads(job["preset_cases"])
+        print(job["key"], sum(map(len, presets.values())))
+PY
+```

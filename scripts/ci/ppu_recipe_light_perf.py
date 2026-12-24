@@ -341,6 +341,18 @@ def baseline_chip(resolved, devices):
     return chip
 
 
+def _channelwise_fp8(group):
+    weights = group.get("weights") or {}
+    inputs = group.get("input_activations") or {}
+    return (
+        weights.get("type") == inputs.get("type") == "float"
+        and weights.get("num_bits") == inputs.get("num_bits") == 8
+        and weights.get("strategy") == "channel"
+        and inputs.get("strategy") == "token"
+        and inputs.get("dynamic") is True
+    )
+
+
 def verify_checkpoint_precision(resolved, checkpoint):
     """Check the mounted export and return its bounded prefix replay window."""
     if resolved["model_id"] == "zai-org/GLM-5.3-Flash":
@@ -361,6 +373,27 @@ def verify_checkpoint_precision(resolved, checkpoint):
         ):
             raise ValueError(
                 "Expected a GLM-5.3-Flash MXFP4-FP8 checkpoint with KDA and K-pool"
+            )
+        return 0
+    if resolved["model_id"] == "MiniMaxAI/MiniMax-M3.1-Flash":
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        sparse = text.get("sparse_attention_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        groups = quant.get("config_groups") or {}
+        if (
+            resolved["precision"] != "fp8"
+            or config.get("model_type") != "minimax_m3_vl"
+            or text.get("num_hidden_layers") != 60
+            or sparse.get("sparse_block_size") != 128
+            or sparse.get("sparse_topk_blocks") != 16
+            or quant.get("quant_method") != "compressed-tensors"
+            or not any(_channelwise_fp8(group) for group in groups.values())
+        ):
+            raise ValueError(
+                "Expected a MiniMax-M3.1-Flash channelwise FP8 checkpoint with MSA"
             )
         return 0
     if resolved["model_id"] != "deepseek-ai/DeepSeek-V4.1-Flash":
