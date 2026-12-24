@@ -11,6 +11,9 @@
     },
     "prefill_bs1_q4096": {
       "median_us": 421081.5625
+    },
+    "prefill_bs1_q65536": {
+      "median_us": 6386436.0
     }
   },
   "schema_version": 1

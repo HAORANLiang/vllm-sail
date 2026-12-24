@@ -26,6 +26,7 @@ def test_glm_flash_matrix(monkeypatch):
         method="mtp",
         drafts=2,
         dep_budget=1024,
+        tp_prefill=(2048, 4096, 16384, 32768, 65536),
         dep_utilization=0.95,
         excluded_128k={
             ("TP_decode_only", "decode_bs32_ctx128k"),

@@ -40,10 +40,16 @@ the per-rank count by eight when naming a case. For example,
 
 | Workload | TP8 | DP8+EP |
 | --- | --- | --- |
-| Fresh prefill | One request of 4K, 16K, 64K or 100K | 1 × 1,024, 2 × 512 or 4 × 256 per rank, always 8,192 tokens per node |
+| Fresh prefill | One request of 4K, 16K, 32K, 64K or 100K | 1 × 1,024, 2 × 512 or 4 × 256 per rank, always 8,192 tokens per node |
 | Decode, mixed decodes and verify | BS 1, 8, 32 | BS 1, 4, 16 per rank, or 8, 32, 128 per node |
 | Extra prompt in mixed | 2,048 tokens | 512 tokens per rank |
-| Cached and chunked | One 1,024-token suffix | One 512-token suffix per rank |
+| Cached | One 256- or 1,024-token suffix | One 256- or 512-token suffix per rank |
+| Chunked | One 1,024-token suffix | One 512-token suffix per rank |
+
+Compare the same 256-token suffix after 32K and 128K histories across
+models. For DeepSeek-V4.1-Flash a cache hit also replays 128 SWA tokens,
+so the 256-token suffix schedules 384 tokens per rank. Keep the longer
+suffixes to compare cached and chunked requests at matching query lengths.
 
 ## Configure and check the recipe
 
@@ -98,10 +104,10 @@ KV cache. Each case still runs its own warmup and timed iterations.
 
 | Job | Cases sharing an engine | Max model length | Step tokens | Sequences per rank |
 | --- | --- | ---: | ---: | ---: |
-| TP8 | Prefill (4) | 102528 | 102528 | 1 |
-| TP8 | Decode, mixed, cached, chunked (16) | 132224 | 4096 | 33 |
+| TP8 | Prefill (5) | 102528 | 102528 | 1 |
+| TP8 | Decode, mixed, cached, chunked (18) | 132224 | 4096 | 33 |
 | TP8 | Verify (6) | 132224 | 256 | 32 |
-| DP8+EP | Prefill, decode, mixed, cached, chunked (19) | 132224 | 1024 | 17 |
+| DP8+EP | Prefill, decode, mixed, cached, chunked (21) | 132224 | 1024 | 17 |
 | DP8+EP | Verify (6) | 132224 | 256 | 16 |
 
 The TP8 prefill engine preserves the original 0.80 memory utilization.
@@ -122,8 +128,13 @@ eight devices and two launches (ordinary forward, MTP2 verification).
   Reserve space for state snapshots by using 0.90 memory utilization for
   DEP verification and 0.95 for the other DEP scenarios.
 * Compare 2,048 and 4,096 fresh tokens around the sparse indexer's short
-  prefill limit. The TP sweep continues to 16K and 32K. DEP redistributes
+  prefill limit. TP2 continues to 16K, 32K and 64K with a 65,536-token
+  step budget and a maximum model length of 65,792. DEP redistributes
   1,024 new tokens per rank over one, two and four requests.
+* The [64K sweep](https://github.com/vllm-project/vllm-sail/actions/runs/51277080136/job/158404946184)
+  passed. The [100K trial](https://github.com/vllm-project/vllm-sail/actions/runs/51278461579/job/158503778570)
+  returned no timings for the TP2 prefill group. Defer 100K until it has a
+  verified baseline. The group failure does not establish a memory limit.
 * Aligned 32K and 128K histories always start at the same phase of the
   four-token K-pool. `1@32772` fills a pool, and `3@32773:2` verifies
   three tokens across a pool boundary. Run both on each topology.
@@ -178,6 +189,11 @@ For V4.1 this yielded 12 jobs covering 29 base cases and 22 individual
 long-context jobs. Once capacity is understood, enable grouping and repeat
 capture using the final limits. The V4.1 policy runs the same two jobs in
 both modes. Changing engine limits or grouping can change the medians.
+
+A fresh prompt has zero history, even at 100K. The long-context split
+therefore keeps all fresh lengths together. When raising the prefill
+budget, capture the smaller sweep first, then add the longest prompt
+and measure again with the final engine limits.
 
 1. Check that each successful job reports `captured`. In private retention,
    open `<run>-<attempt>/light_perf/<job-key>/`. Match the SHA in `index.json`,

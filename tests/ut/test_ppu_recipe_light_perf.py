@@ -405,6 +405,7 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
         "prefill_4k=4096",
         "prefill_16k=16384",
+        "prefill_32k=32768",
         "prefill_64k=65536",
         "prefill_100k=102400",
     ]
@@ -578,6 +579,11 @@ def test_run_light_perf_with_both_policy_formats(
     recipe_path, policy_path = _write_policy(source, recipe, kind)
     monkeypatch.setattr(recipe, "REPO_ROOT", source)
     baseline = json.loads(BASELINE.read_text())
+    # Legacy policies use their original four prompts.
+    baseline["metrics"] = {
+        name: baseline["metrics"][name]
+        for name in ("prefill_4k", "prefill_16k", "prefill_64k", "prefill_100k")
+    }
     baseline["config"] = {"sdk_sha256": "e" * 64, "torch_sha256": "d" * 64}
     for metric in baseline["metrics"].values():
         metric["cv"] = 0
@@ -861,7 +867,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         *resolved["argv"],
     ]
     assert launch.call_args.kwargs["cwd"] == args.results_dir
-    tokens = {f"prefill_{n}k": n * 1024 for n in (4, 16, 64, 100)}
+    tokens = {f"prefill_{n}k": n * 1024 for n in (4, 16, 32, 64, 100)}
     measurements.assert_called_once_with(
         args.results_dir / "forward.json",
         {name: [{"query_len": n}] for name, n in tokens.items()},

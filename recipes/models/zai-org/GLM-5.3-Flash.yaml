@@ -191,8 +191,8 @@ presets:
     args:
       - --kv-cache-dtype=bfloat16
       - --gpu-memory-utilization=0.90
-      - --max-model-len=33024
-      - --max-num-batched-tokens=32768
+      - --max-model-len=65792
+      - --max-num-batched-tokens=65536
       - --max-num-seqs=1
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
@@ -201,6 +201,7 @@ presets:
       --case, "prefill_bs1_q4096=4096",
       --case, "prefill_bs1_q16384=16384",
       --case, "prefill_bs1_q32768=32768",
+      --case, "prefill_bs1_q65536=65536",
       --output-json, forward.json
     ]
   # One TP2 engine covers decode, mixed, cached and chunked requests.
