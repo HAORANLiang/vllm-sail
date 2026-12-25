@@ -22,7 +22,9 @@ ppu:
   default_features:
     - tool_calling
     - reasoning
-  external_env: []
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+    - DEEPEP_NUM_MAX_ICN_PEERS
 model:
   model_id: deepseek-ai/DeepSeek-V4-Pro
   base_args:
@@ -33,18 +35,8 @@ model:
     - "256"
     - --kv-cache-dtype
     - fp8
-    - --gpu-memory-utilization
-    - "0.95"
-    - --max-model-len
-    - auto
-    - --compilation-config
-    - '{"cudagraph_mode":"FULL_DECODE_ONLY","mode":0}'
-    - --distributed-timeout-seconds
-    - "3600"
-    - --cpu-distributed-timeout-seconds
-    - "3600"
   base_env:
-    VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
 features:
   tool_calling:
     args:
@@ -67,7 +59,7 @@ features:
       dspark:
         args:
           - --speculative-config
-          - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}'
 variants:
   default:
     label: MXFP4-FP8
@@ -90,8 +82,8 @@ variants:
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology:
-      kind: single_node
-      nodes: 1
+      kind: multi_node
+      nodes: 2
       devices_per_node: 16
     assets:
       model: deepseek-v4-pro-w8a8-int8
@@ -104,28 +96,174 @@ variants:
       - "16"
       - --gpu-memory-utilization
       - "0.9"
-      - --max-num-seqs
-      - "32"
+      - --max-model-len
+      - auto
+      - --pipeline-parallel-size
+      - "2"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --master-addr
+      - "{master_addr}"
+      - --reasoning-config
+      - '{"reasoning_parser":"deepseek_v4","reasoning_start_str":"","reasoning_end_str":""}'
     extra_env:
-      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
-hardware_overrides:
-  zhenwu_m890:
-    extra_args: []
-    extra_env: {}
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
 presets:
   prefill:
     select:
       features:
         spec_decoding: false
-    args: []
+  # The single-node MTP probe is still required by Fast Sanity.
   decode:
+    hardware: zhenwu_m890
+    doc_tier: ci_only
     select:
       features:
         spec_decoding: true
-    args: []
+    args:
+      - --gpu-memory-utilization
+      - "0.95"
+      - --max-model-len
+      - auto
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","mode":0}'
+      - --distributed-timeout-seconds
+      - "3600"
+      - --cpu-distributed-timeout-seconds
+      - "3600"
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+  decode_ep: &decode_ep
+    remove_args: [--tensor-parallel-size, --pipeline-parallel-size, --reasoning-config]
+    select:
+      features:
+        spec_decoding: dspark
+    args:
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --gpu-memory-utilization
+      - "0.9"
+      - --max-model-len
+      - auto
+      - --compilation-config
+      - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --distributed-timeout-seconds
+      - "3600"
+      - --cpu-distributed-timeout-seconds
+      - "3600"
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --master-addr
+      - "{master_addr}"
+      - --data-parallel-address
+      - "{master_addr}"
+      - --data-parallel-rpc-port
+      - "13345"
+    env: &decode_env
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    hardware_overrides:
+      zhenwu_m890: &m890_decode
+        topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+        args:
+          - --data-parallel-size
+          - "32"
+          - --data-parallel-size-local
+          - "8"
+          - --api-server-count
+          - "8"
+          - --distributed-executor-backend
+          - mp
+          - --max-num-batched-tokens
+          - "1024"
+          - --max-num-seqs
+          - "128"
+        env:
+          VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: "1"
+          DEEPEP_NUM_MAX_ICN_PEERS: "32"
+      zhenwu_810e: &int8_decode
+        topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 16}
+        args:
+          - --data-parallel-size
+          - "64"
+          - --data-parallel-size-local
+          - "16"
+          - --api-server-count
+          - "16"
+          - --data-parallel-backend
+          - mp
+          - --max-num-batched-tokens
+          - "512"
+          - --max-num-seqs
+          - "64"
+        env:
+          VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: "0"
+  pd_prefill:
+    pd_router:
+      kind: vllm_router
+      policy: round_robin
+      kv_connector: mooncake
+      extra_args:
+        - --worker-startup-timeout-secs
+        - "7200"
+        - --request-timeout-secs
+        - "3600"
+    topology: {kind: pd_disagg, role: prefill, nodes: 1, devices_per_node: 8}
+    select:
+      features:
+        spec_decoding: dspark
+    json_args:
+      --kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_producer
+        kv_connector_extra_config: {device_name: "{ib_devices}"}
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_DISAGGREGATION_MODE: prefill
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+    hardware_overrides:
+      zhenwu_m890:
+        args: [--max-model-len, "102400"]
+      zhenwu_810e:
+        # PP2 and PP1 register different SWA KV groups with Mooncake.
+        topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 16}
+        remove_args: [--pipeline-parallel-size]
+        args: [--data-parallel-size, "2", --gpu-memory-utilization, "0.85"]
+  pd_decode:
+    <<: *decode_ep
+    json_args:
+      --kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_consumer
+        kv_connector_extra_config: {device_name: "{ib_devices}"}
+    env:
+      <<: *decode_env
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_DISAGGREGATION_MODE: decode
+      VLLM_HOST_IP: "{kv_ip}"
+    hardware_overrides:
+      zhenwu_m890:
+        <<: *m890_decode
+        topology: {kind: pd_disagg, role: decode, nodes: 4, devices_per_node: 8}
+      zhenwu_810e:
+        <<: *int8_decode
+        topology: {kind: pd_disagg, role: decode, nodes: 4, devices_per_node: 16}
+    variant_overrides:
+      default: &pd_context
+        args: [--max-model-len, "102400"]
+      w8a8_int8: *pd_context
 notes: >-
-  Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
-  performance baseline (TP8, FP8 KV cache, block size 256, FULL_DECODE_ONLY
-  compilation config, and DeepSeek V4 parsers). Static catalog entries add
-  prefill/decode slots and the 16-card Zhenwu 810E w8a8_int8 variant. Prefix
-  caching is controlled by the test policy.
+  Set VLLM_USE_RUST_FRONTEND=1 for M890 prefill, including pd_prefill.
+  On all four decode nodes, unset SAILSHMEM_DISABLE_MNNVL on M890 (all
+  32 devices must share one ICN domain) or unset DEEPEP_NUM_MAX_ICN_PEERS
+  on 810E. Add --headless on nonzero ranks for multi-node launches.
+  On decode ranks 1/2/3 also remove --api-server-count and set
+  --data-parallel-start-rank to 8/16/24 on M890 or 16/32/48 on 810E.
+  Use port 12345 for each service, 8998 for the prefill bootstrap and
+  8999 for the router.

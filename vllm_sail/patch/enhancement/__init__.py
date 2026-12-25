@@ -44,6 +44,7 @@ from vllm_sail.patch.enhancement import deepseek_v41_fused_layout  # noqa: F401
 from vllm_sail.patch.enhancement import simulated_router_graphs
 from vllm_sail.patch.enhancement import mxfp4
 from vllm_sail.patch.enhancement import step5_kv_transfer_mooncake
+from vllm_sail.patch.enhancement import sharegpt_input_len
 from vllm_sail.patch.enhancement import residual  # noqa: F401
 
 # Leaf-style modules (like residual/): define their replacements without vLLM
@@ -54,6 +55,7 @@ from vllm_sail.patch.enhancement import linear_quant_target  # noqa: F401
 
 triton_warmup.install()
 deep_gemm_int8_profiling_warmup.install()
+models.minimax_m3_msa.install_profile_buffers()
 # The V2 runner caches kernel providers at import. Install after import_gates.
 from vllm_sail.patch.bugfix import warmup_active_seqs
 
@@ -63,6 +65,7 @@ mega_moe.install()
 mxfp4.install()
 step5_kv_transfer_mooncake.install()
 simulated_router_graphs.install()
+sharegpt_input_len.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401
