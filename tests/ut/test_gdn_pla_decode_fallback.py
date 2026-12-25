@@ -88,7 +88,7 @@ def _miss(*args):
 
 
 def _unexpected_pla(*args):
-    pytest.fail("Unsupported GDN activations must bypass PLA")
+    pytest.fail("Unsupported decode dtypes must bypass PLA")
 
 
 def _run(
@@ -102,8 +102,9 @@ def _run(
     is_kda=False,
     capturing=False,
     qkv_dtypes=("bf16", "bf16", "bf16"),
+    state_dtype="fp32",
 ):
-    """Extract the body with a faked PLA kernel and an FP32 state pool.
+    """Extract the body with a faked PLA kernel.
 
     By default BF16 activations satisfy the PLA dtype check. With offsets,
     ``T`` is the flattened token count.
@@ -146,7 +147,7 @@ def _run(
     q = Tensor((1, tokens, 2, 128), qkv_dtypes[0])
     k = Tensor((1, tokens, 2, 128), qkv_dtypes[1])
     v = Tensor((1, tokens, 4, 128), qkv_dtypes[2])
-    initial_state = Tensor((tokens + 1, 4, 128, 128), "fp32")
+    initial_state = Tensor((tokens + 1, 4, 128, 128), state_dtype)
     result = function(PATCH, NAME, namespace)(
         a_log,
         a,
@@ -165,19 +166,37 @@ def _run(
 
 
 @pytest.mark.parametrize(
-    ("dtype", "is_kda"), [("bf16", False), ("fp16", False), ("fp32", True)]
+    ("dtype", "state_dtype", "is_kda"),
+    [
+        ("bf16", "fp32", False),
+        ("bf16", "bf16", False),
+        ("fp16", "fp32", False),
+        ("fp32", "fp32", True),
+    ],
 )
-def test_pla_success_returns_without_triton(modules, dtype, is_kda):
+def test_pla_success_returns_without_triton(modules, dtype, state_dtype, is_kda):
     """A satisfied PLA call returns its result without the Triton fallback."""
     sentinel = object()
 
     result, state, launches = _run(
-        modules, lambda *args: sentinel, is_kda=is_kda, qkv_dtypes=(dtype,) * 3
+        modules,
+        lambda *args: sentinel,
+        is_kda=is_kda,
+        qkv_dtypes=(dtype,) * 3,
+        state_dtype=state_dtype,
     )
     out, final_state = result
     assert out is sentinel  # PLA fast-path result is returned unchanged
     assert final_state is state
     assert launches == []  # the Triton fallback did not run
+
+
+def test_kda_bf16_state_uses_triton(modules):
+    (_, final_state), state, launches = _run(
+        modules, _unexpected_pla, is_kda=True, state_dtype="bf16"
+    )
+    assert final_state is state
+    assert len(launches) == 1
 
 
 @pytest.mark.parametrize(

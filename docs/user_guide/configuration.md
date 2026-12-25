@@ -62,12 +62,14 @@ native fused kernel, then Triton.
 An explicit `pla`, `cuda` or `triton` choice overrides that legacy switch for
 GDN decode only. Prefill and KDA retain their existing selection.
 
-PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32 SSM
-state (`--mamba-ssm-cache-dtype float32`) and K=V=128. The resolver preserves
-the configured cache dtype. Direct GDN decode calls with FP32 activations
-fall back to Triton. Explicit backend choices fail at initialization for
-missing dependencies or unsupported static configurations, including `pla`
-with an FP32 model.
+GDN PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32
+or BF16 SSM state pool, and K=V=128. The PLA kernels accumulate in FP32 and
+round on state write-back. BF16 state was verified with PLA >= 1.1.0 on
+Zhenwu M890. KDA PLA decode still requires `--mamba-ssm-cache-dtype float32`.
+The resolver preserves the configured cache dtype. Direct GDN decode calls
+with FP32 activations fall back to Triton. Explicit backend choices fail at
+initialization for missing dependencies or unsupported static configurations,
+including `pla` with an FP32 model.
 
 Native `cuda` requires a real CUDA dispatch implementation. A schema or an
 unsupported-op stub is insufficient. Its fused MTP kernel applies only to
