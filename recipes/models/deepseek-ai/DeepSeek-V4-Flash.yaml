@@ -19,17 +19,22 @@ ppu:
     kind: single_node
     nodes: 1
     devices_per_node: 8
-  default_features: []
-  external_env: []
+  default_features:
+    - tool_calling
+    - reasoning
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
 model:
   model_id: deepseek-ai/DeepSeek-V4-Flash
   base_args:
     - --tensor-parallel-size
-    - "8"
+    - "4"
     - --gpu-memory-utilization
     - "0.9"
-    - --max-model-len
-    - "16384"
+    - --kv-cache-dtype
+    - fp8
+    - --block-size
+    - "256"
     - --trust-remote-code
     - --seed
     - "0"
@@ -54,7 +59,7 @@ features:
       dspark:
         args:
           - --speculative-config
-          - '{"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"}'
+          - '{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic"}'
 variants:
   default:
     label: MXFP4-FP8
@@ -82,39 +87,34 @@ variants:
     hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8
     golden_model_key: deepseek_v4_int8
     served_name: deepseek-v4-int8
-    extra_args: []
-    extra_env: {}
-hardware_overrides:
-  zhenwu_m890:
-    extra_args: []
+    extra_args:
+      - --tensor-parallel-size
+      - "8"
     extra_env: {}
 presets:
   prefill:
     select:
       features:
         spec_decoding: false
-    args: []
   decode_nographs:
+    doc_tier: ci_only
     hardware: zhenwu_810e
-    variants:
-      - w8a8_int8
+    variants: [w8a8_int8]
     select:
       features:
-        spec_decoding: false
+        tool_calling: false
+        reasoning: false
+    remove_args: [--kv-cache-dtype, --block-size]
     args:
+      - --max-model-len
+      - "16384"
       - --enforce-eager
   decode: &single_node_decode
-    remove_args:
-      - --tensor-parallel-size
-      - --seed
+    remove_args: [--tensor-parallel-size, --seed]
     select:
       features:
-        tool_calling: true
-        reasoning: true
-        spec_decoding: true
-    args:
-      - --data-parallel-size
-      - "8"
+        spec_decoding: dspark
+    args: &decode_limits
       - --enable-expert-parallel
       - --all2all-backend
       - deepep_low_latency
@@ -122,26 +122,95 @@ presets:
       - "1024"
       - --max-num-seqs
       - "128"
-      - --kv-cache-dtype
-      - fp8
-      - --block-size
-      - "256"
       - --distributed-timeout-seconds
       - "3600"
       - --cpu-distributed-timeout-seconds
       - "3600"
-      - --compilation-config
-      - '{"cudagraph_mode": "FULL_DECODE_ONLY", "custom_ops": ["all"]}'
-    env:
-      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
-  # Existing callers keep the M890 preset names and policy digests.
+    hardware_overrides:
+      zhenwu_m890: &m890_decode
+        args:
+          - --data-parallel-size
+          - "8"
+          - --max-model-len
+          - auto
+          - --compilation-config
+          - '{"cudagraph_mode": "FULL_DECODE_ONLY", "custom_ops": ["all"]}'
+        env:
+          HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+          VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      zhenwu_810e:
+        topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+        remove_args: [--reasoning-config]
+        args:
+          - --data-parallel-size
+          - "16"
+          - --max-model-len
+          - auto
+        env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+  # Keep the M890 policy alias without publishing a duplicate deployment.
   dp_ep_low_latency:
     <<: *single_node_decode
     hardware: zhenwu_m890
+    doc_tier: ci_only
+    hardware_overrides:
+      zhenwu_m890: *m890_decode
+  pd_prefill:
+    pd_router:
+      kind: vllm_router
+      policy: round_robin
+      kv_connector: mooncake
+      extra_args:
+        - --worker-startup-timeout-secs
+        - "7200"
+        - --request-timeout-secs
+        - "3600"
+    topology: {kind: pd_disagg, role: prefill, nodes: 1, devices_per_node: 8}
+    tp: 8
+    remove_args: [--seed]
+    select:
+      features:
+        spec_decoding: dspark
+    args:
+      - --max-num-seqs
+      - "32"
+      - --enable-chunked-prefill
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"device_name":"{ib_devices}"}}'
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_DISAGGREGATION_MODE: prefill
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+    hardware_overrides:
+      zhenwu_810e:
+        remove_args: [--reasoning-config]
+  pd_decode:
+    topology: {kind: pd_disagg, role: decode, nodes: 1, devices_per_node: 8}
+    remove_args: [--tensor-parallel-size, --seed]
+    select:
+      features:
+        spec_decoding: dspark
+    args: *decode_limits
+    json_args:
+      --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+      --kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_consumer
+        kv_connector_extra_config: {device_name: "{ib_devices}"}
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_DISAGGREGATION_MODE: decode
+      VLLM_HOST_IP: "{kv_ip}"
+    hardware_overrides:
+      zhenwu_m890:
+        args: [--data-parallel-size, "8"]
+      zhenwu_810e:
+        topology: {kind: pd_disagg, role: decode, nodes: 1, devices_per_node: 16}
+        remove_args: [--reasoning-config]
+        args: [--data-parallel-size, "16"]
 notes: >-
-  The M890 MXFP4 baseline and dp_ep_low_latency preset back the existing TP8
-  and single-node DP8+EP policies. The prefill and decode slots expose the TP8
-  path without speculative decoding and the DP8+EP path with DSpark. The
-  810E W8A8 INT8 variant uses the TP8 decode_nographs preset for Fast Sanity
-  and the TP8 prefill preset for Nightly. Multi-node EP and disaggregated PD
-  require separate model-specific validation.
+  Standalone prefill uses TP4 on M890 and TP8 on 810E. Mooncake uses a
+  dedicated TP8 prefill node and one DP8 (M890) or DP16 (810E) decode node.
+  Use port 12345 for each service, 8998 for the prefill bootstrap and 8999
+  for the router.
