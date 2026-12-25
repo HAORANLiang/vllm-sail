@@ -466,7 +466,35 @@ PR #59 or later and a DeepGEMM-for-sail build with channelwise FP8 einsum.
 
 ### MegaMoE
 
-On Zhenwu M890, select MegaMoE with expert parallelism:
+On Zhenwu-810E, DeepSeek V4 and V4.1 INT8 MegaMoE can use vLLM EPLB.
+For a compatible channelwise INT8 checkpoint, an example with eight
+redundant experts is
+
+```bash
+vllm serve /path/to/deepseek-int8 --tensor-parallel-size 8 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe \
+  --enable-eplb --eplb-config '{"num_redundant_experts":8}'
+```
+
+The routed expert count plus redundant experts must be divisible by the EP
+size, with at most 128 physical experts per rank. Load-time processing
+interleaves INT8 gate/up weights and their FP32 scales once. EPLB moves
+both projections and both scale tensors together in this layout. Restart
+the server to load a new checkpoint. Step5 INT8 still requires EPLB off.
+
+For INT8 MegaMoE with TP=PCP=1 and DBO disabled, set
+`VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB` to a positive per-workspace
+memory ceiling. Keep `VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE` at zero.
+At warmup each EP group uses the lower of this ceiling and half the least
+free device memory. The DeepGEMM layout API determines the aligned row
+capacity. Reserve space separately for model activations and the KV cache.
+All forwards share the same allocation for a given group and geometry.
+Eager execution splits oversized steps into synchronized rounds using the
+largest scheduled row count across ranks. Graph capture requires enough
+space for a full step. Leaving both variables unset retains the normal
+scheduler-sized allocation.
+
+On Zhenwu-M890, use the following command to enable expert parallelism with MegaMoE.
 
 ```bash
 vllm serve /path/to/deepseek-v41 \
