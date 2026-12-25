@@ -2524,6 +2524,7 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
         "scripts/ci/ppu_upstream_reuse.py",
+        "scripts/ci/ppu_reuse_pytest.py",
         "scripts/ci/ppu_reuse_runner.py",
     ],
 )
@@ -3502,6 +3503,34 @@ def test_nightly_executor_binds_writer_comment_to_current_pr_head(
 
 
 @pytest.mark.parametrize(
+    "image_outcome,expected",
+    [
+        ("failure", "Runtime image validation failed"),
+        ("success", "Case selection failed"),
+    ],
+)
+def test_nightly_reports_selection_failure_to_pr(image_outcome, expected):
+    from scripts.ci.ppu_pr_nightly import NightlyController
+
+    needs = {
+        "select": {"result": "failure", "outputs": {"image_outcome": image_outcome}},
+        "build": {"result": "skipped"},
+        "recipe": {"result": "skipped"},
+    }
+    current, gh, _ = make_controller(
+        {"inputs": {**INPUTS, "case_id": "all"}}, {"NEEDS": json.dumps(needs)}
+    )
+    gh.page(COMMENTS, [])
+    gh.add("POST", ROOT + COMMENTS, {})
+    control = NightlyController(gh, current.event, current.env)
+    with pytest.raises(module().Rejected, match=expected):
+        control.report()
+    assert f"**{expected}**" in reply(gh)
+    assert SHA in reply(gh) and control.execution_url in reply(gh)
+    assert states(gh) == []
+
+
+@pytest.mark.parametrize(
     "case_result,reason",
     [
         ("success", "not_applicable"),
@@ -3987,6 +4016,7 @@ REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
         ("tests/upstream_reuse/modules/spec_decode.json.bak", "false"),
         ("tests/upstream_reuse/config_fixtures/org/model/config.json", "false"),
         ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
+        ("scripts/ci/ppu_reuse_pytest.py", "false"),
         ("scripts/ci/ppu_reuse_runner.py", "false"),
         ("tests/conftest.py", "false"),
         ("vllm_sail/platform.py", "false"),
