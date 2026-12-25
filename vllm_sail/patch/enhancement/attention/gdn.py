@@ -99,13 +99,13 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     grid = (NV, HV, B) if split_batch_head_grid else (NV, B * HV)
     # PPU MODIFICATION: begin
 
-    # PLA dispatches on the activation dtype independently of the FP32
-    # state pool. Direct FLA callers bypass the layer's backend selection.
+    # PLA checks activation dtype independently of the FP32 or BF16 state
+    # pool. Direct FLA callers bypass the layer's backend selection.
     cuda_k_last_packed = get_sail_cuda_pla_k_last_packed()
     if (
         cuda_k_last_packed is not None
         and mixed_qkv.dtype in (torch.float16, torch.bfloat16)
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
         and ssm_state_indices.dtype == torch.int32
         and B > 0
         and K == 128
@@ -261,7 +261,10 @@ def fused_sigmoid_gating_delta_rule_update(
         and beta_scale == 1.0
         and inplace_final_state
         and initial_state is not None
-        and initial_state.dtype == torch.float32
+        and (
+            initial_state.dtype == torch.float32
+            or (not is_kda and initial_state.dtype == torch.bfloat16)
+        )
         and ssm_state_indices is not None
         and ssm_state_indices.dtype == torch.int32
         and (
