@@ -628,7 +628,10 @@ fi
 
 
 @pytest.mark.parametrize("external", [False, True])
-@pytest.mark.parametrize("revision", ["a" * 40, "local-ci-20261029"])
+@pytest.mark.parametrize(
+    "revision",
+    ["a" * 40, "local-ci-20261029", "local", "local-20260731", "main", "A.B_" * 32],
+)
 @pytest.mark.parametrize("fast", [False, True])
 def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
     script = tmp_path / "entrypoint.sh"
@@ -680,7 +683,7 @@ def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
         ["bash", str(script), "recipe-mount-probe"], env=env, capture_output=True
     )
     assert invalid.returncode == 2 and not invalid.stdout
-    (model / "refs/main").write_text(revision)
+    (model / "refs/main").write_bytes(f" \t{revision} \r\n".encode())
     if external:
         snapshot.unlink()
         snapshot.symlink_to(tmp_path)
@@ -803,6 +806,62 @@ def test_pr_fast_sanity_policy_mounts(tmp_path, hardware):
         (job / "monitor.log").write_text(f"[worker-0] {receipt}")
         subprocess.run(["bash", script, "recipe-fast-mounts"], env=env, check=True)
         assert output.read_text() == f"volumes={dg}:{dg}:ro,{mount}:{mount}:ro\n"
+
+
+def test_fast_sanity_810e_int8_snapshot_diagnostics(tmp_path):
+    dataset = tmp_path.resolve() / "datasets"
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text().replace("/nas_aisw/datasets", str(dataset))
+    )
+    model = "T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8"
+    env = {
+        **os.environ,
+        "MODEL_ID": model,
+        "ART_NONCE": ART_NONCE,
+        "TIER": "fast_sanity",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_810e",
+    }
+    cache = dataset / "hf_cache/hub" / ("models--" + model.replace("/", "--"))
+    (cache / "refs").mkdir(parents=True)
+    (cache / "snapshots").mkdir()
+    ref = cache / "refs/main"
+    revision = "local-ci-20261029"
+    checkpoint = dataset / "checkpoints/LLM/T-HEAD/v4" / model.split("/")[1]
+    (cache / "snapshots" / revision).symlink_to(checkpoint)
+    command = ["bash", script, "recipe-mount-probe"]
+
+    def rejected(reason, **overrides):
+        result = subprocess.run(
+            command, env={**env, **overrides}, capture_output=True, text=True
+        )
+        assert result.returncode == 2 and not result.stdout
+        assert reason in result.stderr and str(tmp_path) not in result.stderr
+
+    rejected("Invalid mount probe input", MODEL_ID="../bad")
+    rejected("Invalid mount probe input", ART_NONCE="")
+    rejected("missing or empty")
+    for value in ("", " \t\r\n"):
+        ref.write_text(value)
+        rejected("missing or empty")
+    for value in ("..", "bad..ref", "invalid/ref", "x" * 129, ".hidden", "two words"):
+        ref.write_text(value)
+        rejected("unsupported revision")
+    ref.write_text(revision)
+    rejected("unavailable snapshot")
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    receipt = subprocess.check_output(command, env=env, text=True)
+    assert receipt == f"PPU_RECIPE_MOUNT {ART_NONCE} {checkpoint}\n"
+    sibling = cache.with_name("models--other--model")
+    sibling.mkdir()
+    (cache / "snapshots/main").symlink_to(sibling)
+    ref.write_text("main")
+    rejected("Snapshot points outside the selected model cache")
+    ref.write_text(revision)
+    alias = cache.rename(cache.with_name("alias"))
+    cache.symlink_to(alias)
+    rejected("aliased model cache")
 
 
 def test_fast_sanity_trusted_mounts_and_pr_rejection(tmp_path):

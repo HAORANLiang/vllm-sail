@@ -1263,6 +1263,235 @@ def test_fast_sanity_only_trusted_probe_sees_dataset_root():
     assert worker["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
 
 
+def test_mount_probe_public_reason_allowlist(tmp_path):
+    from scripts.ci import ppu_recipe_diagnostics as diagnostics
+
+    messages = {
+        "HF cache or GSM8K directory is unavailable in the mount probe": "cache_unavailable",
+        "Mount probe found a missing or empty HF cache ref": "ref_missing",
+        "Mount probe found an unsupported revision in the HF cache": "ref_unsupported",
+        "Mount probe found an unavailable snapshot in the HF cache": "snapshot_missing",
+        "Mount probe refused an aliased model cache": "cache_aliased",
+        "Snapshot points outside the selected model cache": "snapshot_out_of_scope",
+        "Resolved snapshot is not a permitted checkpoint mount": "target_out_of_scope",
+        "Cannot resolve scoped 810E checkpoint in the mount probe": "catalog_unresolved",
+        "Invalid mount probe input": "invalid_input",
+    }
+    assert diagnostics.MOUNT_PROBE_FAILURE_REASONS == {
+        f"mount_probe_{suffix}" for suffix in (*messages.values(), "failed")
+    }
+    entrypoint = (ROOT / "scripts/ci/ppu_k8s_pod_entrypoint.sh").read_text()
+    job = tmp_path / "job-1"
+    job.mkdir()
+    (tmp_path / "_setup").mkdir()
+    log = job / "monitor.log"
+    for message, suffix in messages.items():
+        assert f"echo '{message}' >&2" in entrypoint
+        for prefix in ("", "[worker-0] ", "2026-12-26T18:14:11.824Z "):
+            log.write_bytes(f"private {tmp_path}\n{prefix}{message}\r\n".encode())
+            reason = diagnostics.mount_probe_failure_reason(tmp_path, "")
+            assert reason == f"mount_probe_{suffix}"
+    result = run_shell(
+        'python3 -I "$DIAGNOSTICS" --mount-probe',
+        env={
+            **os.environ,
+            "DIAGNOSTICS": diagnostics.__file__,
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "MOUNT_JOB_NAME": job.name,
+        },
+        check=True,
+    )
+    assert result.stdout == "mount_probe_invalid_input\n" and not result.stderr
+
+
+def test_mount_probe_rejects_unsafe_logs_and_partial_lines(tmp_path):
+    from scripts.ci.ppu_recipe_diagnostics import (
+        LOG_TAIL_LIMIT,
+        mount_probe_failure_reason,
+    )
+
+    root = tmp_path / "logs"
+    job = root / "job-1"
+    job.mkdir(parents=True)
+    log = job / "monitor.log"
+    message = "Invalid mount probe input"
+    fallback = "mount_probe_failed"
+    assert mount_probe_failure_reason(root, "") == fallback
+    for line in (f"{message} {tmp_path}", f"prefix {message}", "unknown", ""):
+        log.write_text(f"[worker-0] {line}\n")
+        assert mount_probe_failure_reason(root, job.name) == fallback
+    log.write_text(f"{message}\nprivate" + f"{message}\n".ljust(LOG_TAIL_LIMIT))
+    assert mount_probe_failure_reason(root, job.name) == fallback
+    log.write_text("x" * LOG_TAIL_LIMIT + f"\n{message}\n")
+    assert mount_probe_failure_reason(root, job.name) == "mount_probe_invalid_input"
+    (root / "job-2").mkdir()
+    assert mount_probe_failure_reason(root, "") == fallback
+    assert mount_probe_failure_reason(root, "../logs/job-1") == fallback
+    (root / "alias").symlink_to(job)
+    assert mount_probe_failure_reason(root, "alias") == fallback
+    (tmp_path / "alias").symlink_to(root)
+    assert mount_probe_failure_reason(tmp_path / "alias", job.name) == fallback
+    target = log.rename(tmp_path / "private")
+    log.symlink_to(target)
+    assert mount_probe_failure_reason(root, job.name) == fallback
+    log.unlink()
+    log.mkdir()
+    assert mount_probe_failure_reason(root, job.name) == fallback
+
+
+@pytest.mark.parametrize(
+    "probe,mounts,worker,job_name,status,reason",
+    [
+        (
+            "failure",
+            "skipped",
+            "skipped",
+            "probe-job",
+            "fail",
+            "mount_probe_ref_missing",
+        ),
+        ("failure", "skipped", "skipped", "", "fail", "mount_probe_ref_missing"),
+        ("success", "failure", "skipped", "probe-job", "fail", "mount_receipt_invalid"),
+        ("cancelled", "skipped", "skipped", "", "cancelled", "not_applicable"),
+        ("success", "success", "failure", "probe-job", "fail", "runtime_setup_failed"),
+        ("skipped", "success", "failure", "", "fail", "runtime_setup_failed"),
+        ("success", "success", "skipped", "probe-job", "not_run", "not_applicable"),
+        ("skipped", "skipped", "skipped", "", "not_run", "not_applicable"),
+    ],
+)
+def test_fast_sanity_retains_only_the_failed_job_logs(
+    tmp_path, probe, mounts, worker, job_name, status, reason
+):
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    retain = find_step(steps, id="retain")
+    collect = find_step(steps, id="collect")
+    publish = find_step(steps, id="publish")
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(mode=0o700)
+    context = {
+        "steps.runtime.outcome": "success",
+        "steps.verify-trusted.outcome": "success",
+        "steps.mount-probe.outcome": probe,
+        "steps.mounts.outcome": mounts,
+        "steps.recipe.outcome": worker,
+        "steps.collect.outcome": "success",
+        "steps.runtime.outputs.trusted_host": str(ROOT),
+        "steps.runtime.outputs.artifacts": str(artifacts),
+        "steps.runtime.outputs.public": str(tmp_path),
+        "steps.runtime.outputs.mount_log_dir": str(tmp_path / "probe"),
+        "steps.runtime.outputs.log_dir": str(tmp_path / "worker"),
+        "steps.mount-probe.outputs.job_name": job_name,
+        "steps.recipe.outputs.job_name": "" if worker == "skipped" else "worker-job",
+        "inputs.pr_head_sha": "a" * 40,
+        "matrix.model.key": "deepseek-v4-flash-810e",
+    }
+    summary = tmp_path / "step-summary"
+
+    def step_env(step):
+        env = {
+            **os.environ,
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+            "GITHUB_WORKSPACE": str(tmp_path / "workspace"),
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+        }
+        for key, value in step["env"].items():
+            if value.startswith("${{"):
+                value = expression(value, context)
+                value = str(value).lower() if isinstance(value, bool) else value or ""
+            env[key] = value
+        return env
+
+    for name in ("probe", "worker"):
+        log_dir = tmp_path / name
+        log_dir.mkdir(mode=0o700)
+        job = log_dir / f"{name}-job"
+        job.mkdir(mode=0o700)
+        (job / "monitor.log").write_text(
+            f"{name} diagnostic {tmp_path}\n"
+            "[worker-0] Mount probe found a missing or empty HF cache ref\n"
+        )
+    # Collection must never try to recover candidate artifacts from the probe.
+    assert expression(collect["env"]["LOG_DIR"], context) == str(tmp_path / "worker")
+    assert not expression(
+        retain["if"], {**context, "steps.verify-trusted.outcome": "failure"}
+    )
+    assert expression(retain["if"], context) == (status != "not_run")
+    if status != "not_run":
+        output = tmp_path / "output"
+        result = run_shell(
+            retain["run"], env=step_env(retain), output=output, strict=True, check=True
+        )
+        assert not result.stdout and not result.stderr
+        assert read_github_file(output) == {"retention": "retained"}
+        retained = (
+            archive / "vllm/logs/vllm-sail/101-1/fast_sanity/deepseek-v4-flash-810e"
+        )
+        expected = "probe" if worker == "skipped" else "worker"
+        assert (
+            (retained / "monitor.log").read_text().startswith(f"{expected} diagnostic")
+        )
+        context["steps.retain.outcome"] = "success"
+        context["steps.retain.outputs.retention"] = "retained"
+    else:
+        context["steps.retain.outcome"] = "skipped"
+    result = run_shell(publish["run"], env=step_env(publish), strict=True, check=True)
+    public = (tmp_path / "summary.json").read_text()
+    report = json.loads(public)
+    assert report["status"] == status
+    assert report["failure_reason"] == reason
+    assert report["retention"] == (
+        "not_configured" if status == "not_run" else "retained"
+    )
+    assert f"failure_reason: {reason}\n" in result.stdout == summary.read_text()
+    assert not result.stderr
+    assert str(tmp_path) not in result.stdout + public
+
+
+@pytest.mark.parametrize("probe", [True, False])
+def test_fast_sanity_clamps_diagnostics_before_publication(tmp_path, probe):
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    publish = find_step(steps, id="publish")
+    diagnostics = (ROOT / "scripts/ci/ppu_recipe_diagnostics.py").read_text()
+    host = fake_ci_checkout(
+        tmp_path / "trusted",
+        {
+            "ppu_recipe_diagnostics.py": diagnostics
+            + "\nprint('private diagnostic', file=sys.stderr)\n"
+            + "print('private diagnostic')\n"
+            + "def mount_probe_failure_reason(*args): return 'mount_probe_raw /private'\n"
+            + "def failure_reason(*args): return 'mount_probe_ref_missing'\n"
+        },
+    )
+    summary = tmp_path / "step-summary"
+    result = run_shell(
+        publish["run"],
+        env={
+            **os.environ,
+            "TRUSTED_HOST_DIR": str(host),
+            "MOUNT_PROBE_OUTCOME": "failure" if probe else "success",
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "RECIPE_OUTCOME": "skipped" if probe else "failure",
+            "RETENTION_OUTCOME": "failure",
+            "RETENTION": "failed",
+            "TIER": "fast_sanity",
+            "PRIVATE_DIR": str(tmp_path / "private"),
+            "PUBLIC_DIR": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        check=True,
+    )
+    public = (tmp_path / "summary.json").read_text()
+    expected = "mount_probe_failed" if probe else "unknown"
+    assert json.loads(public)["failure_reason"] == expected
+    assert f"failure_reason: {expected}\n" in result.stdout == summary.read_text()
+    assert not result.stderr and "private" not in result.stdout + public
+
+
 def test_pr_pipeline_is_the_only_ppu_pull_request_route():
     for path in WORKFLOWS.glob("*.y*ml"):
         triggers = workflow(path.name)[True]
@@ -4271,7 +4500,7 @@ def test_recipe_retention_and_publication(
             "TIER": tier,
             "TRUSTED_CI_DIR": str(ROOT),
             "PPU_CI_SOURCE_DIR": str(ROOT),
-            "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
+            "TRUSTED_HOST_DIR": str(ROOT),
             "PRIVATE_DIR": str(private_dir),
             "PUBLIC_DIR": str(public_dir),
             "GITHUB_STEP_SUMMARY": str(job_summary),
@@ -4434,6 +4663,7 @@ def test_failed_recipe_retains_logs_without_summary(
         env={
             **env,
             "TRUSTED_CI_DIR": str(ROOT),
+            "TRUSTED_HOST_DIR": str(ROOT),
             "RETENTION_OUTCOME": "success",
             "RETENTION": "retained",
             "PRIVATE_DIR": str(private_dir),
@@ -5440,11 +5670,8 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     prepare = fast["prepare"]
     sanity = fast["sanity"]
     worker = next(step for step in sanity["steps"] if step.get("id") == "recipe")
-    retention = next(step for step in sanity["steps"] if step.get("id") == "retain")
     assert worker["env"]["TIER"] == "fast_sanity"
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
-    assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
-    assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
     assert sanity["timeout-minutes"] == 120
     assert (
         int(worker["with"]["timeout_minutes"])
@@ -6546,10 +6773,15 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert (
                 publish_step["env"]["COLLECT_OUTCOME"] == "${{ steps.collect.outcome }}"
             )
-            assert (
-                publish_step["env"]["PPU_CI_TRUSTED_HOST_DIR"]
-                == "${{ steps.runtime.outputs.trusted_host }}"
-            )
+            trusted = publish_step["env"]["TRUSTED_HOST_DIR"]
+            for result in ("success", "skipped", "failure"):
+                context = {
+                    "steps.verify-trusted.outcome": result,
+                    "steps.runtime.outputs.trusted_host": "verified",
+                }
+                assert expression(trusted, context) == (
+                    "verified" if result == "success" else ""
+                )
             assert "PPU_CI_SOURCE_DIR" not in publish_step["env"]
 
 
@@ -7343,6 +7575,7 @@ def test_recipe_fast_sanity_publish_fails_closed_when_artifact_collection_fails(
             **os.environ,
             "PPU_CI_PRIVATE_RESULTS_ROOT": "",
             "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
+            "TRUSTED_HOST_DIR": str(ROOT),
             "PPU_CI_SOURCE_SHA": "a" * 40,
             "PPU_CI_ARTIFACT_DIR": str(art_dir),
             "TIER": "fast_sanity",

@@ -183,6 +183,7 @@ jobs:
             mount_log_dir="$(mktemp -d "${log_dir%/*}/ppu-k8s-mount-log-XXXXXX")"
             printf '::add-mask::%s\n' /nas_aisw/datasets
             echo "::add-mask::${mount_log_dir}"
+            chmod 0700 "$mount_log_dir"
             printf 'mount_log_dir=%s\n' "$mount_log_dir" >> "$GITHUB_OUTPUT"
           fi
 
@@ -374,7 +375,10 @@ jobs:
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success'
+        if: >-
+          always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' &&
+          (steps.recipe.outcome != 'skipped' || steps.mount-probe.outcome == 'failure' ||
+          steps.mount-probe.outcome == 'cancelled' || steps.mounts.outcome == 'failure')
         env:
           PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
@@ -384,8 +388,14 @@ jobs:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          RETAIN_PROBE: ${{ steps.mount-probe.outcome == 'failure' || steps.mount-probe.outcome == 'cancelled' || steps.mounts.outcome == 'failure' }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
         run: |
           umask 077
+          if [[ "${RETAIN_PROBE:-}" == true ]]; then
+            export LOG_DIR="$MOUNT_LOG_DIR" JOB_NAME="$MOUNT_JOB_NAME" RECIPE_OUTCOME=failure
+          fi
           python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_retention.py"
 
       - name: Publish recipe sanity status
@@ -396,7 +406,11 @@ jobs:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           RETENTION: ${{ steps.retain.outputs.retention }}
-          PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          TRUSTED_HOST_DIR: ${{ steps.verify-trusted.outcome == 'success' && steps.runtime.outputs.trusted_host || '' }}
+          MOUNT_PROBE_OUTCOME: ${{ steps.mount-probe.outcome }}
+          MOUNTS_OUTCOME: ${{ steps.mounts.outcome }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
           TIER: fast_sanity
@@ -415,26 +429,56 @@ jobs:
             cancelled) status=cancelled ;;
             *) status=not_run ;;
           esac
+          if [[ "${MOUNT_PROBE_OUTCOME:-}" == failure || "${MOUNTS_OUTCOME:-}" == failure ]]; then
+            status=fail
+          elif [[ "${MOUNT_PROBE_OUTCOME:-}" == cancelled ]]; then
+            status=cancelled
+          fi
           case "$RETENTION" in
             retained|not_configured|failed) retention="$RETENTION" ;;
-            *) retention=failed ;;
+            *) if [[ "$status" == not_run && "$RETENTION_OUTCOME" == skipped ]]; then retention=not_configured; else retention=failed; fi ;;
           esac
-          reason=not_applicable
-          if [[ "$RECIPE_OUTCOME" == failure && "$collect_outcome" == success ]]; then
-            reason=$(python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_diagnostics.py")
-          elif [[ "$status" == fail && "$collect_outcome" != success ]]; then
-            reason=artifact_collection_failed
-          elif [[ "$status" == fail && "$RETENTION_OUTCOME" != success ]]; then
-            reason=private_retention_failed
-          fi
-          printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -I - "$status" "$retention" "$reason" <<'PYTHON'
+          python3 -I - "$status" "$retention" "$collect_outcome" <<'PYTHON'
+          import contextlib
           import json
           import os
           import stat
           import sys
           from pathlib import Path
 
+          def public_reason():
+              if sys.argv[1] != "fail":
+                  return "not_applicable"
+              probe = os.environ.get("MOUNT_PROBE_OUTCOME") == "failure"
+              if not probe:
+                  if os.environ.get("MOUNTS_OUTCOME") == "failure":
+                      return "mount_receipt_invalid"
+                  if sys.argv[3] != "success":
+                      return "artifact_collection_failed"
+                  if os.environ["RECIPE_OUTCOME"] != "failure":
+                      return "private_retention_failed"
+              fallback = "mount_probe_failed" if probe else "unknown"
+              trusted = os.environ.get("TRUSTED_HOST_DIR")
+              if not trusted:
+                  return fallback
+              try:
+                  sys.path.insert(0, str(Path(trusted) / "scripts/ci"))
+                  import ppu_recipe_diagnostics as diagnostics
+
+                  if probe:
+                      allowed = diagnostics.MOUNT_PROBE_FAILURE_REASONS
+                      reason = diagnostics.mount_probe_failure_reason(
+                          Path(os.environ["MOUNT_LOG_DIR"]), os.environ.get("MOUNT_JOB_NAME", "")
+                      )
+                  else:
+                      allowed = diagnostics.MODEL_FAILURE_REASONS
+                      reason = diagnostics.failure_reason(Path(os.environ["PRIVATE_DIR"]), os.environ["TIER"])
+                  return reason if reason in allowed else fallback
+              except Exception:
+                  return fallback
+
+          with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
+              reason = public_reason()
           source = Path(os.environ["PRIVATE_DIR"]) / "results" / "summary.json"
           timings = {}
           try:
@@ -468,13 +512,16 @@ jobs:
           public = {
               "status": sys.argv[1],
               "retention": sys.argv[2],
-              "failure_reason": sys.argv[3],
+              "failure_reason": reason,
               "timings": public_timings,
           }
           (Path(os.environ["PUBLIC_DIR"]) / "summary.json").write_text(
               json.dumps(public, allow_nan=False) + "\n", encoding="utf-8"
           )
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
+              summary = f"Recipe sanity: {sys.argv[1]}\nretention: {sys.argv[2]}\nfailure_reason: {reason}"
+              print(summary)
+              print(summary, file=output)
               for key, value in public_timings.items():
                   if value is not None:
                       output.write(f"{key}: {value}\n")
