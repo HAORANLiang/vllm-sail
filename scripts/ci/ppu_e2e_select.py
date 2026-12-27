@@ -214,14 +214,16 @@ def _recipe_entries(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
     selected_keys = requested if requested else list(by_slug)
-    overrides = ppu_recipe.model_sanity_overrides() if tier == "model_sanity" else {}
+    external = active_root.resolve() != REPO_ROOT.resolve()
+    overrides = (
+        ppu_recipe.model_sanity_overrides()
+        if tier == "model_sanity" and external
+        else {}
+    )
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
-        if (
-            tier in {"fast_sanity", "model_sanity"}
-            and active_root.resolve() != REPO_ROOT.resolve()
-        ):
+        if tier in {"fast_sanity", "model_sanity"} and external:
             # The trusted selector reads policy data from older PR checkouts.
             # Ignore retired scheduling metadata, not other unknown keys.
             pol_doc.pop("replaces_legacy_cases", None)

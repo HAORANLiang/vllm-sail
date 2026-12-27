@@ -3616,8 +3616,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         == "${{ steps.verify_target.outputs.target_sha }}"
     )
 
-    # P1 #1b: ppu-build-and-test.yaml runtime-image runs ppu_runtime_image.sh from
-    # a trusted sparse checkout of github.sha rather than inputs.pr_head_sha.
+    # Validate runtime image config using the trusted workflow checkout.
     runtime_steps = workflow("ppu-build-and-test.yaml")["jobs"]["runtime-image"][
         "steps"
     ]
@@ -3685,7 +3684,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         pin_step["env"]["PPU_CI_RUNTIME_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
     )
     assert "--resolve-image --github-output" in pin_step["run"]
-    assert "ppu_runtime_image.sh" not in pin_step["run"]
+    assert 'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py"' in pin_step["run"]
     assert "docker" not in pin_step["run"]
     assert not any("cluster-run" in s.get("uses", "") for s in resolve_job["steps"])
     fake_trusted = fake_ci_checkout(tmp_path / "trusted")
@@ -5009,136 +5008,9 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline_and_nightly():
             r"\b(?:pytest|bash|python3?)\s+.*(?:tests/upstream_reuse|ppu_upstream_reuse\.(?:py|sh))",
             text,
         )
-        or 'ppu_runtime_container.sh" upstream-reuse' in text
         or 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in text
     }
     assert runners == {"_ppu-upstream-reuse.yaml"}
-
-
-@pytest.mark.parametrize(
-    "upstream_sha,count,missing_cache,accepted",
-    [
-        ("b" * 40, "1", None, True),
-        ("c" * 40, "1", None, False),
-        ("b" * 40, "2", None, True),
-        ("b" * 40, "0", None, False),
-        ("b" * 40, "1", "hub", False),
-        ("b" * 40, "1", "checkpoints", False),
-    ],
-)
-def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
-    tmp_path, upstream_sha, count, missing_cache, accepted
-):
-    source, upstream, wheels, artifacts, binaries = [
-        tmp_path / name for name in ("source", "upstream", "wheels", "artifacts", "bin")
-    ]
-    for directory in (source, upstream, wheels, artifacts, binaries):
-        directory.mkdir()
-    (source / ".github").mkdir()
-    (source / ".github/vllm-main-verified.commit").write_text("b" * 40 + "\n")
-    (source / "scripts/ci").mkdir(parents=True)
-    (source / "scripts/ci/ppu_runtime_image.sh").write_text(
-        (ROOT / "scripts/ci/ppu_runtime_image.sh").read_text()
-    )
-    (upstream / "vllm").mkdir()
-    (upstream / "vllm/__init__.py").write_text("")
-    hf_home = tmp_path / "hf_cache"
-    checkpoint_root = tmp_path / "checkpoints"
-    checkpoint = checkpoint_root / "opt-125m"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text('{"model_type":"opt"}')
-    snapshots = hf_home / "hub/models--facebook--opt-125m/snapshots"
-    snapshots.mkdir(parents=True)
-    (snapshots / "main").symlink_to(
-        os.path.relpath(checkpoint, snapshots), target_is_directory=True
-    )
-    commands = {
-        "git": (
-            "import os,sys\n"
-            "print(os.environ['UPSTREAM_SHA'] if sys.argv[sys.argv.index('-C')+1].endswith('/upstream') "
-            "else 'a'*40)\n"
-        ),
-        "flock": "pass\n",
-        "docker": (
-            "import json,os,sys\n"
-            "with open(os.environ['DOCKER_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
-            "if sys.argv[1:3] == ['image','inspect']: print('sha256:'+'d'*64)\n"
-        ),
-    }
-    for name, body in commands.items():
-        path = binaries / name
-        path.write_text(f"#!{sys.executable}\n" + body)
-        path.chmod(0o755)
-    log = tmp_path / "docker.jsonl"
-    env = {
-        **os.environ,
-        "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-        "PPU_CI_SOURCE_DIR": str(source),
-        "PPU_CI_SOURCE_SHA": "a" * 40,
-        "PPU_CI_UPSTREAM_DIR": str(upstream),
-        "PPU_CI_WHEELS_DIR": str(wheels),
-        "PPU_CI_ARTIFACT_DIR": str(artifacts),
-        "PPU_CI_DEVICE_COUNT": count,
-        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
-        "PPU_CI_WHEEL_SOURCE_SHA": "e" * 40,
-        "PPU_CI_RUNTIME_IMAGE": "runner-configured",
-        "HF_HOME": str(hf_home / "missing" if missing_cache == "hub" else hf_home),
-        "PPU_CI_REUSE_CHECKPOINT_ROOT": str(
-            checkpoint_root / "missing"
-            if missing_cache == "checkpoints"
-            else checkpoint_root
-        ),
-        "GITHUB_TOKEN": "never-pass-this-token",
-        "UPSTREAM_SHA": upstream_sha,
-        "DOCKER_LOG": str(log),
-    }
-    result = subprocess.run(
-        ["bash", str(ROOT / "scripts/ci/ppu_runtime_container.sh"), "upstream-reuse"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert (result.returncode == 0) is accepted, result.stderr
-    calls = (
-        [json.loads(line) for line in log.read_text().splitlines()]
-        if log.exists()
-        else []
-    )
-    creates = [call for call in calls if call[0] == "create"]
-    if not accepted:
-        assert not creates
-        return
-    args = creates[0]
-    assert f"type=bind,source={upstream},target=/upstream,readonly" in args
-    assert f"type=bind,source={source},target=/source,readonly" in args
-    assert f"type=bind,source={wheels},target=/wheels,readonly" in args
-    assert f"type=bind,source={artifacts},target=/artifacts" in args
-    assert f"type=bind,source={hf_home},target={hf_home},readonly" in args
-    assert (
-        f"type=bind,source={checkpoint_root},target={checkpoint_root},readonly" in args
-    )
-    assert not Path(os.readlink(snapshots / "main")).is_absolute()
-    assert (snapshots / "main/config.json").is_file()
-    assert (snapshots / "main").resolve() == checkpoint
-    assert "HF_HOME=" + str(hf_home) in args
-    assert "HF_HUB_CACHE=" + str(hf_home / "hub") in args
-    assert "HUGGINGFACE_HUB_CACHE=" + str(hf_home / "hub") in args
-    assert "TRANSFORMERS_CACHE=" + str(hf_home / "hub") in args
-    assert "HF_MODULES_CACHE=/tmp/hf-modules" in args
-    assert "HF_HUB_OFFLINE=1" in args
-    assert "TRANSFORMERS_OFFLINE=1" in args
-    assert "REUSE_CHECKPOINT_ROOT=" + str(checkpoint_root) in args
-    assert "TESTED_SAIL_COMMIT=" + "a" * 40 in args
-    assert "EXPECTED_SAIL_COMMIT=" + "e" * 40 in args
-    assert "EXPECTED_VLLM_COMMIT=" + "b" * 40 in args
-    assert "VLLM_SOURCE_ROOT=/upstream" in args
-    assert args[-1] == "/source/scripts/ci/ppu_upstream_reuse.sh"
-    assert f"REUSE_CARDS={count}" in args
-    assert "--ipc=host" in args
-    assert sum(arg.startswith("--device=/dev/alixpu_ppu") for arg in args) == int(count)
-    assert not any(
-        "TOKEN" in arg or "never-pass" in arg or "PPU_SDK" in arg for arg in args
-    )
 
 
 def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_closed():

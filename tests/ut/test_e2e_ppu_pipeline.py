@@ -13,7 +13,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE = ROOT / "scripts" / "ci" / "ppu_e2e_smoke.sh"
-RUNTIME = ROOT / "scripts" / "ci" / "ppu_runtime_container.sh"
 SELECT = ROOT / "scripts" / "ci" / "ppu_e2e_select.py"
 MODELS = ROOT / "scripts" / "ci" / "ppu_e2e_models.json"
 EVAL_SCRIPT = ROOT / "scripts" / "eval" / "ppu_gsm8k_eval.py"
@@ -337,10 +336,9 @@ def test_selector_cli_emits_smoke_matrix() -> None:
 # --- scripts -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("script", [SMOKE, RUNTIME])
-def test_e2e_shell_scripts_have_valid_bash_syntax(script: Path) -> None:
+def test_e2e_smoke_has_valid_bash_syntax() -> None:
     result = subprocess.run(
-        ["bash", "-n", str(script)],
+        ["bash", "-n", str(SMOKE)],
         capture_output=True,
         text=True,
     )

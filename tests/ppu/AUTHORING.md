@@ -232,7 +232,8 @@ CI runners. Promotion follows three tiers:
    `execution_timeout_minutes` is 120, and `recipe_timeout_minutes` is 110.
    Use positive whole minutes. Keep the Recipe timeout below the execution
    timeout and the combined queue and execution budget at or below 330 minutes
-   to leave time for cleanup and artifact upload.
+   to leave time for cleanup and artifact upload. See the
+   [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
 
 ## 6. Reference Exemplar & Local Verification
 

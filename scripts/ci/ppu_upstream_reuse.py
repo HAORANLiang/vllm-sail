@@ -166,7 +166,6 @@ def selection(modules, scope, changes, requested=()):
         ) or path in {
             "scripts/ci/ppu_k8s_pod_entrypoint.sh",
             "scripts/ci/ppu_k8s_recipe_collect.py",
-            "scripts/ci/ppu_runtime_container.sh",
             "scripts/ci/ppu_ci_command.py",
             "scripts/ci/ppu_ci_plan.py",
             "scripts/ci/ppu_ci_deps.sh",

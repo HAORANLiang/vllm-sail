@@ -656,4 +656,4 @@ def test_image_selection_does_not_use_subprocess_or_docker():
     source = images.Path(images.__file__).read_text()
     assert "import subprocess" not in source
     assert "docker pull" not in source
-    assert "ppu_runtime_image.sh" not in source
+    assert "os.system(" not in source

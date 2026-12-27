@@ -5480,18 +5480,13 @@ def model_sanity_schedule(tier: dict[str, Any], *, context: str) -> dict[str, in
 
 def model_sanity_overrides() -> dict[str, dict[str, int]]:
     """Schedules from the workflow ref for older checkouts without this metadata."""
-    # Remove this fallback once the trusted main selector accepts scheduling
-    # and both 810E policies carry their own budgets (RFC #552, PR-5b).
-    overrides = {
-        slug: {
-            "priority": 1,
-            "queue_timeout_minutes": 120,
-            "execution_timeout_minutes": 210,
-            "recipe_timeout_minutes": 195,
-        }
-        for slug in ("minimax-m3-810e", "minimax-m3.1-flash-810e")
-    }
-    for path in sorted((DEFAULT_POLICY_ROOT / "models").glob("*.yaml")):
+    models_dir = DEFAULT_POLICY_ROOT / "models"
+    if not models_dir.is_dir():
+        raise FileNotFoundError(f"Expected model policy directory at {models_dir}")
+
+    # releases/v0.36.0 has the 810E policies but predates scheduling.
+    overrides = {}
+    for path in sorted(models_dir.glob("*.yaml")):
         policy = _load_yaml(path)
         tier = policy.get("tiers", {}).get("model_sanity", {})
         if "scheduling" in tier:
