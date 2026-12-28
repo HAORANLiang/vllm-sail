@@ -1405,10 +1405,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        retained workspace and index combining). Compressed columns can be
-        shared by consumers of the same KV source; SWA columns are layer-local
-        and are always refreshed. Only the kernel call and output handling are
-        PPU-specific.
+        workspace and index combining). Consumers of the same KV source can
+        share compressed columns outside piecewise graphs. SWA columns are
+        layer-local and are always refreshed.
         """
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
@@ -1445,23 +1444,21 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         get_retained = getattr(workspace_manager, "get_retained", None)
         forward_key = None
         if not swa_only and get_retained is not None:
-            from vllm.forward_context import get_forward_context
+            from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 
-            # Metadata and paged-cache addresses can be reused between steps.
-            # An opaque per-forward token also prevents a consumer-only call
-            # from finding a previous batch's retained compressed columns.
-            forward_key = get_forward_context().additional_kwargs.setdefault(
-                "vllm_sail.dsv41.prefill_kv", object()
-            )
+            # Captured kernels between eager attention calls can overwrite the
+            # workspace tail on replay without calling get_simultaneous().
+            if not in_piecewise_cudagraph():
+                # Metadata and paged-cache addresses can repeat across steps.
+                forward_key = get_forward_context().additional_kwargs.setdefault(
+                    "vllm_sail.dsv41.prefill_kv", object()
+                )
         for chunk in chunk_plan:
             chunk_start, chunk_end, chunk_n, chunk_m = chunk
             chunk_size = chunk_end - chunk_start
             kv_spec = ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16)
             intact = False
-            if swa_only or get_retained is None:
-                # Older vLLM wheels lack the retained-workspace API. Keep the
-                # original always-gather path there instead of caching views
-                # into scratch storage whose writes we cannot track.
+            if forward_key is None:
                 kv_ws, idx_ws, lens_ws = workspace_manager.get_simultaneous(
                     kv_spec, *index_specs
                 )
