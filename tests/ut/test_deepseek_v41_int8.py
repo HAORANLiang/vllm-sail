@@ -170,6 +170,7 @@ def installed(monkeypatch, patch_utils_module):
         return sharing.available
 
     class Engram:
+        forward = operation("engram_forward_upstream")
         _create_embedding = operation("embedding_upstream")
 
     checkpoint = {}

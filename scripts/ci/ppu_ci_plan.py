@@ -3,18 +3,19 @@
 
 import json
 import re
-from dataclasses import dataclass
+from typing import NamedTuple
 
 MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
-REUSE_LAUNCHERS = ".github/vllm-main-verified.commit .github/workflows/_ppu-upstream-reuse.yaml .github/workflows/ppu-build-and-test.yaml .github/workflows/ppu-pr-ci.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_plan.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_image_stack.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_reuse_pytest.py scripts/ci/ppu_reuse_runner.py scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_upstream_reuse.py scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_wheel_manifest.py".split()
+REUSE_LAUNCHERS = ".github/vllm-main-verified.commit .github/workflows/_ppu-upstream-reuse.yaml .github/workflows/ppu-build-and-test.yaml .github/workflows/ppu-pr-ci.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_plan.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_build_image.json scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_image_stack.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_k8s_recipe_collect.py scripts/ci/ppu_reuse_pytest.py scripts/ci/ppu_reuse_runner.py scripts/ci/ppu_upstream_reuse.py scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_wheel_manifest.py".split()
 REUSE_MODULE = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.json")
 SKIP_PPU_PREFIXES = tuple(
     "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
 )
 SKIP_PPU_FILES = {
-    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/publish-public-wiki.yaml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
+    "tests/ut/test_ppu_pin_operator.py",
+    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/publish-public-wiki.yaml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
     *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py scripts/ci/public_docs.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tests/upstream_reuse/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
-    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_runtime_container.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_public_docs.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_ppu_upstream_reuse.py".split(),
+    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_public_docs.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_ppu_upstream_reuse.py".split(),
 }
 
 WORKFLOW = "ppu-build-and-test.yaml"
@@ -45,6 +46,8 @@ SOURCE_SCRIPTS = {
     "scripts/ci/ppu_ci_deps.sh",
     "scripts/ci/ppu_e2e_recipe_sanity.sh",
     "scripts/ci/ppu_pin_ut.sh",
+    "scripts/ci/ppu_pin_operator.json",
+    "scripts/ci/ppu_pin_operator.py",
     "scripts/ci/ppu_reuse_pytest.py",
     "scripts/ci/ppu_upstream_reuse.sh",
 }
@@ -99,8 +102,8 @@ def equivalent_lanes(paths):
     return tuple(lane for lane in LANES if not paths & LANE_INPUTS[lane])
 
 
-@dataclass(frozen=True)
-class Preview:
+# The standalone selector also imports this module on Python 3.6 hosts.
+class Preview(NamedTuple):
     run: dict
     lanes: tuple
     url: str
@@ -368,23 +371,38 @@ def retire_unverified(control, number, trigger):
 
 
 def report(control):
-    # A later full-suite request must invalidate a narrower preview even if
-    # no new pull_request run starts for the label change.
-    if control.event.get("label", {}).get("name") == "ready-run-all-tests":
-        pr = control.api("GET", f"/pulls/{control.event['pull_request']['number']}")
-        if pr["state"] == "open" and pr["base"]["ref"] == "main" and all_tests(pr):
-            head = pr["head"]["sha"]
+    trigger = control.event["workflow_run"]
+    if (
+        trigger["event"] != "pull_request"
+        or trigger["path"] != f".github/workflows/{WORKFLOW}"
+    ):
+        return
+    title = trigger.get("display_title") or ""
+    # The PR controls the title. Only a live label on the same PR head
+    # can revoke narrower credit. This path can never grant credit.
+    request = re.fullmatch(r"PPU full suite request PR #([1-9][0-9]*)", title)
+    if request:
+        pr = control.api("GET", f"/pulls/{request[1]}")
+        head = pr["head"]["sha"]
+        source = (pr["head"].get("repo") or {}).get("full_name")
+        if (
+            trigger["status"] == "completed"
+            and trigger["repository"]["full_name"] == control.repo
+            and pr["state"] == "open"
+            and pr["base"]["ref"] == "main"
+            and pr["base"]["repo"]["full_name"] == control.repo
+            and trigger["head_sha"] == head
+            and trigger["head_branch"] == pr["head"]["ref"]
+            and source
+            and (trigger.get("head_repository") or {}).get("full_name") == source
+            and all_tests(pr)
+        ):
             status = current_status(control, head)
             if status and (status.get("description") or "").startswith("Preview pr "):
                 control.status(head, "pending", FULL_REQUIRED)
         return
-    trigger = control.event["workflow_run"]
-    match = TITLE.fullmatch(trigger.get("display_title") or "")
-    if (
-        not match
-        or trigger["event"] != "pull_request"
-        or trigger["path"] != f".github/workflows/{WORKFLOW}"
-    ):
+    match = TITLE.fullmatch(title)
+    if not match:
         return
     pr = control.api("GET", f"/pulls/{match[1]}")
     try:

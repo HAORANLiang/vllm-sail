@@ -1148,63 +1148,6 @@ def test_report_status_error_must_fail_job():
     assert not gh.writes(COMMENTS)
 
 
-@pytest.mark.parametrize(
-    "change,notify",
-    [
-        ({}, True),
-        ({"action": "unlabeled"}, False),
-        ({"label": {"name": "other"}}, False),
-        ({"label": {"name": "ready-run-all-tests"}}, True),
-        ({"pull_request": {**PR, "state": "closed"}}, False),
-        ({"pull_request": {**PR, "draft": True}}, False),
-        ({"pull_request": {**PR, "user": {"login": "TRUSTED"}}}, False),
-    ],
-)
-def test_notify_filters_event_author_and_labels(change, notify):
-    event = {
-        "action": "labeled",
-        "label": {"name": "ready"},
-        "pull_request": PR,
-        **change,
-    }
-    control, gh, _ = make_controller(event)
-    permission(gh)
-    permission(gh, "TRUSTED")
-    gh.page(COMMENTS, [])
-    gh.add("POST", ROOT + COMMENTS, {})
-    control.notify()
-    assert bool(gh.writes(COMMENTS)) is notify
-    if notify:
-        text = reply(gh)
-        for command in module().COMMANDS:
-            assert command in text
-        assert "<!-- ppu-ci-authorized -->" in text
-        assert "new commits" in text.lower()
-        assert "CI selects the required test lanes from the PR diff" in text
-        assert "automatic" not in text and "behind" in text
-
-
-@pytest.mark.parametrize("user,sent", [(BOT, False), (USER, True)])
-def test_notify_bot_marker_deduplication(user, sent):
-    control, gh, _ = make_controller(
-        {"action": "labeled", "label": {"name": "ready"}, "pull_request": PR}
-    )
-    permission(gh)
-    gh.page(COMMENTS, [{"user": user, "body": "<!-- ppu-ci-authorized -->"}])
-    gh.add("POST", ROOT + COMMENTS, {})
-    control.notify()
-    assert bool(gh.writes(COMMENTS)) is sent
-
-
-def test_notify_skips_actual_writer():
-    control, gh, _ = make_controller(
-        {"action": "labeled", "label": {"name": "ready"}, "pull_request": PR}
-    )
-    permission(gh, value="write")
-    control.notify()
-    assert not gh.writes(COMMENTS)
-
-
 def test_cli_reads_event_inputs_and_reports_validation_failure(tmp_path):
     event_path = tmp_path / "event.json"
     summary = tmp_path / "summary.txt"
@@ -1219,10 +1162,12 @@ def test_cli_reads_event_inputs_and_reports_validation_failure(tmp_path):
     assert "head_sha" in summary.read_text()
 
 
-@pytest.mark.parametrize("mode", ["validate", "report", "command", "notify"])
+@pytest.mark.parametrize("mode", ["validate", "report", "command", "preview"])
 def test_cli_modes_use_injected_client_and_environment(tmp_path, mode):
     if mode in {"validate", "report"}:
         control, gh, _ = executor_setup()
+    elif mode == "preview":
+        control, gh, _, _ = preview_setup()
     else:
         control, gh, _ = make_controller({"action": "ignored"})
     event_path = tmp_path / "event.json"
@@ -1561,7 +1506,7 @@ def test_cli_real_module_validation_exit_and_summary_without_device_imports(tmp_
         text=True,
         capture_output=True,
     )
-    assert result.returncode == 0 and "command,notify,validate,report" in result.stdout
+    assert result.returncode == 0 and "command,validate,report,preview" in result.stdout
 
 
 def test_native_retry_can_reuse_successful_validate_and_report_new_attempt():
@@ -1623,6 +1568,11 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         elif isinstance(node, ast.ImportFrom):
             if filename == "ppu_ci_command.py" and node.module == "scripts.ci":
                 assert [alias.name for alias in node.names] == ["ppu_ci_plan"]
+            elif (
+                filename == "ppu_ci_command.py"
+                and node.module == "scripts.ci.ppu_wheel_manifest"
+            ):
+                assert [alias.name for alias in node.names] == ["NATIVE_INPUTS"]
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names
 
@@ -1664,10 +1614,6 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         ],
         [
             {
-                "filename": ".github/workflows/notify-ci-authorized.yml",
-                "status": "modified",
-            },
-            {
                 "filename": ".github/workflows/recipe-validate.yaml",
                 "status": "modified",
             },
@@ -1692,6 +1638,10 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         [{"filename": "tests/upstream_reuse/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
         [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_pipeline.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_runner.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_select.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_pin_operator.py", "status": "modified"}],
         [
             {
                 "filename": ".agents/skills/vllm-main-upgrade/SKILL.md",
@@ -1785,6 +1735,8 @@ def test_validate_without_github_sha_degrades_safely(
         ],
         [{"filename": "tests/e2e/test_model.py", "status": "modified"}],
         [{"filename": "tests/ut/test_ppu_recipe.py", "status": "modified"}],
+        [{"filename": "scripts/ci/ppu_pin_operator.py", "status": "modified"}],
+        [{"filename": "scripts/ci/ppu_pin_operator.json", "status": "modified"}],
         [
             {"filename": "scripts/ci/ppu_notify_summary.py", "status": "modified"},
             {"filename": "scripts/ci/ppu_recipe_runner.py", "status": "modified"},
@@ -2096,8 +2048,16 @@ def preview_setup(
 
 
 @pytest.mark.parametrize("scope", ["pr", "all"])
-def test_preview_reports_on_head_and_command_reuses_success(scope):
-    control, gh, _, preview = preview_setup(scope=scope)
+@pytest.mark.parametrize(
+    "path",
+    [
+        PREVIEW_PATH,
+        "scripts/ci/ppu_pin_operator.py",
+        "scripts/ci/ppu_pin_operator.json",
+    ],
+)
+def test_preview_reports_on_head_and_command_reuses_success(scope, path):
+    control, gh, _, preview = preview_setup(scope=scope, paths=(path,))
     # Label churn can create a newer workflow in which all jobs skipped.
     skipped = {**preview, "id": 501, "display_title": "PPU build and test"}
     gh.page(
@@ -2221,13 +2181,68 @@ def test_preview_start_marks_pending_and_does_not_duplicate_partial_lanes():
 def test_late_full_suite_request_invalidates_only_narrow_previews(
     description, expected
 ):
-    control, gh, pr, _ = preview_setup(scope="all")
-    control.event = {"label": {"name": "ready-run-all-tests"}, "pull_request": pr}
+    control, gh, _, _ = preview_setup(scope="all")
+    control.event["workflow_run"].update(
+        display_title="PPU full suite request PR #7", conclusion="skipped"
+    )
     gh.page(
         f"/commits/{SHA}/statuses", [{"context": "PPU CI", "description": description}]
     )
     control.preview()
     assert states(gh) == expected
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "label_removed",
+        "head_changed",
+        "different_fork",
+        "missing_fork",
+        "closed",
+        "active",
+    ],
+)
+def test_full_suite_signal_requires_live_request_on_same_head(change):
+    control, gh, pr, _ = preview_setup(scope="all")
+    trigger = control.event["workflow_run"]
+    trigger.update(display_title="PPU full suite request PR #7", conclusion="skipped")
+    if change == "label_removed":
+        pr["labels"] = [{"name": "ci-preview"}]
+    elif change == "head_changed":
+        trigger["head_sha"] = OLD
+    elif change == "different_fork":
+        trigger["head_repository"] = {"full_name": "other/fork"}
+    elif change == "missing_fork":
+        trigger["head_repository"] = pr["head"]["repo"] = None
+    elif change == "closed":
+        pr["state"] = "closed"
+    elif change == "active":
+        trigger.update(status="in_progress", conclusion=None)
+    gh.page(
+        f"/commits/{SHA}/statuses",
+        [{"context": "PPU CI", "description": "Preview pr success (attempt 1)"}],
+    )
+    control.preview()
+    assert not states(gh)
+
+
+def test_ci_run_dispatches_after_full_suite_label_even_without_reporter(github_output):
+    control, gh, pr, _ = preview_setup()
+    control.preview()
+    assert states(gh) == ["success"]
+    pr["labels"].append({"name": "ready-run-all-tests"})
+    control.command()
+    (dispatch,) = gh.writes(DISPATCH)
+    assert states(gh) == ["success", "pending"]
+    control.event = {**EVENT, "inputs": dispatch[2]["inputs"]}
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["run_all_tests"] == "true"
+    assert "preview_lanes" not in outputs
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
@@ -2458,6 +2473,8 @@ def test_preview_rejects_stale_incomplete_or_untrusted_evidence(case):
         (".github/workflows/ppu-build-and-test.yaml", ""),
         (".github/workflows/_ppu-build.yaml", ""),
         ("scripts/ci/ppu_k8s_pod_entrypoint.sh", ""),
+        ("scripts/ci/ppu_k8s_recipe_collect.py", ""),
+        ("scripts/ci/ppu_ci_images.py", ""),
         ("scripts/ci/ppu_ci_command.py", ""),
     ],
 )
@@ -2519,8 +2536,10 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
     "path",
     [
         ".github/workflows/_ppu-upstream-reuse.yaml",
+        "scripts/ci/build_ppu_wheels.sh",
+        "scripts/ci/ppu_k8s_dgcache.py",
         "scripts/ci/ppu_upstream_reuse.sh",
-        "scripts/ci/ppu_runtime_container.sh",
+        "scripts/ci/ppu_k8s_pod_entrypoint.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
         "scripts/ci/ppu_upstream_reuse.py",
@@ -2713,6 +2732,23 @@ def test_validate_reuses_complete_wheels_for_wheel_output_ignored_changes(
     )
     logs = capsys.readouterr().out
     assert "mode=full" in logs and "555" in logs and OLD in logs
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scripts/ci/ppu_pin_ut.sh",
+        "scripts/ci/ppu_pin_operator.json",
+        "scripts/ci/ppu_pin_operator.py",
+        "tests/e2e/tier_b/test_per_token_fp8_port.py",
+    ],
+)
+def test_pin_changes_run_ppu_even_when_wheels_are_reused(path, github_output):
+    control, gh = reuse_setup(
+        pr_files=[{"filename": path, "status": "modified"}],
+        source_changes={path: tree_entry(path, oid=CHANGED)},
+    )
+    assert validate_pair(control, gh, github_output) == reuse_result("full")
 
 
 @pytest.mark.parametrize(
@@ -2955,6 +2991,7 @@ def donor_artifact(
         "upstream_only_with_history",
         "upstream_only_nightly_reused",
         "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
     ],
 )
 def test_shared_selector_prioritizes_nightly_then_cold_history(
@@ -3030,13 +3067,17 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
             "scripts/ci/ppu_ci_images.py",
             *UPSTREAM_BUILD_INPUTS,
         )
+        changed_input = {
+            "upstream_pin_mismatch": pin,
+            "upstream_sdk_mismatch": "scripts/ci/ppu_build_image.json",
+        }.get(nightly_result)
         base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
-            tree_entry(
-                pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
+            *(
+                tree_entry(path, oid=CHANGED if path == changed_input else BLOB)
+                for path in (pin, *extra_inputs)
             ),
-            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])
@@ -3084,7 +3125,11 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         expected = {"upstream": (555, SHA)}
     elif historical_upstream_only:
         expected = {1: (553, OLD), "upstream": (555, SHA)}
-    elif nightly_result in {"upstream_pin_mismatch", "upstream_only_nightly_reused"}:
+    elif nightly_result in {
+        "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
+        "upstream_only_nightly_reused",
+    }:
         expected = {}
     else:
         expected = {1: (553, OLD)}
@@ -3342,6 +3387,11 @@ def nightly_setup(body, permission_value="write"):
     "body, expected_case_id",
     [
         ("/ci run nightly deepseek-v4-mxfp4-dp-ep", "deepseek-v4-mxfp4-dp-ep"),
+        ("/ci run nightly qwen3.8-27b-810e", "qwen3.8-27b-810e"),
+        (
+            "/ci run nightly deepseek-v4-flash-810e glm-5.3",
+            "deepseek-v4-flash-810e,glm-5.3",
+        ),
         ("/ci run nightly all", "all"),
         (
             "/ci run nightly glm-5.3,deepseek-v4-flash",
@@ -3377,6 +3427,9 @@ def test_nightly_command_dispatches_exact_cases_and_head_without_formal_status(
     [
         ("/ci nightly", "read", "/ci run nightly <case[,case...]|all>"),
         ("/ci run nightly", "read", "List of available Nightly cases"),
+        ("/ci run nightly", "read", "M890 only"),
+        ("/ci run nightly", "read", "/ci run nightly qwen3.8-27b-810e"),
+        ("/ci run nightly all,qwen3.8-27b-810e", "write", "Cannot combine"),
         ("/ci run nightly all,glm-5.3", "write", "Cannot combine"),
         ("/ci run nightly glm-5.3,glm-5.3", "write", "Duplicate"),
         ("/ci run nightly glm-5.3,", "write", "Use `/ci run nightly"),
@@ -3670,6 +3723,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 
     for case, attempt, status, reason, score, micro in (
         ("minimax-m3", 1, "pass", "not_applicable", 0.91, "pass"),
+        ("qwen3.8-27b-810e", 1, "pass", "not_applicable", 0.92, "pass"),
         ("glm-5.3", 1, "fail", "server_startup_failed", None, None),
         ("glm-5.3", 2, "pass", "not_applicable", 0.93, "pass"),
         ("deepseek-v4-flash", 1, "fail", "gsm8k_gate_failed", 0.50, None),
@@ -3691,9 +3745,9 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
             )
         )
 
-    def job(case, attempt, conclusion):
+    def job(case, attempt, conclusion, hardware="zhenwu_m890"):
         return {
-            "name": f"PR Nightly Recipe / Model sanity & micro-E2E {case}",
+            "name": f"PR Nightly Recipe ({hardware}) / Model sanity & micro-E2E {case}",
             "started_at": f"2026-01-01T0{attempt}:00:00Z",
             "completed_at": f"2026-01-01T0{attempt}:10:00Z",
             "conclusion": conclusion,
@@ -3756,6 +3810,17 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     deepseek_failed = job("deepseek-v4-flash", 1, "failure")
     setup_failed = job("deepseek-v4-flash", 2, "failure")
     flash = job("glm-5.3-flash", 1, "success")
+
+    qwen = job("qwen3.8-27b-810e", 1, "success", "zhenwu_810e")
+    body = report(
+        "qwen3.8-27b-810e,glm-5.3",
+        "success",
+        [glm_failed, qwen],
+        [glm_passed, qwen],
+    )
+    assert "(2/2 passed)" in body
+    assert "| `qwen3.8-27b-810e` | recipe | pass | 92.00% (1319) | pass | — |" in body
+    assert body.index("| `qwen3.8-27b-810e`") < body.index("| `glm-5.3`")
 
     # Attempt 1 reads its summary without querying the jobs API.
     assert "- GSM8K: 91.00% (1319 samples)" in report(
@@ -4141,8 +4206,21 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     from scripts.ci import ppu_e2e_select
 
     mod = module()
-    assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
-    assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+    neutral = ppu_e2e_select._is_neutral_companion
+    assert all(neutral(path) for path in mod.SKIP_PPU_FILES)
+    assert all(neutral(prefix + "x") for prefix in mod.SKIP_PPU_PREFIXES)
+    assert neutral("tests/ut/test_unlisted.py")
+    assert not mod.plan.skip_ppu(["tests/ut/test_unlisted.py"])
+    assert not neutral("vllm_sail/platform.py")
+    assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
+    assert "scripts/ci/ppu_build_image.json" in mod.REUSE_LAUNCHERS
+    assert "scripts/ci/ppu_build_image.json" in mod.CI_REUSE_FILES
+    for helper in (
+        "scripts/ci/ppu_k8s_recipe_collect.py",
+        "scripts/ci/ppu_ci_images.py",
+    ):
+        assert helper in mod.REUSE_LAUNCHERS
+        assert helper in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])
@@ -4186,8 +4264,8 @@ def test_cli_validate_falls_back_to_api_default_branch_when_env_empty(tmp_path):
     assert any(call[1] == ROOT for call in gh.calls)
 
 
-@pytest.mark.parametrize("mode", ["command", "notify"])
-def test_cli_comment_and_notify_modes_fail_closed_without_event_file(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["command", "preview"])
+def test_cli_event_modes_fail_closed_without_event_file(tmp_path, mode):
     env = {
         **ENV,
         "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),

@@ -50,6 +50,10 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
+    VLLM_SAIL_EPLB_PREFILL_BOOTSTRAP: bool = False
+    VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE: int = 0
+    VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB: int = 0
+    VLLM_SAIL_V41_PROJECTION_CHUNK_SIZE: int = 0
     VLLM_SAIL_DISABLE_MEGA_GATE: bool = False
     VLLM_SAIL_MEGA_GATE_VERBOSE: bool = True
     VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP: bool = True
@@ -62,6 +66,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_SAIL_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_SAIL_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
@@ -117,6 +123,8 @@ if TYPE_CHECKING:
     VLLM_PPU_USE_TRITON_INT8_QUANT: bool = True
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_PPU_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_PPU_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_PPU_STEP5_DSA_SCORES: str = "v0"
     VLLM_PPU_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_PPU_STEP5_DSA_SCORE_DECODE: str = "v0"
@@ -636,6 +644,52 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         getter=_int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
     ),
     # -- DeepSeek V4.1 -----------------------------------------------------
+    _bool_spec(
+        "VLLM_SAIL_EPLB_PREFILL_BOOTSTRAP",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Use live expert load to trigger early asynchronous placement for "
+            "dedicated eager W8A8 prefill with TP1 and Gloo EPLB. "
+            "Set before the serving process imports the model patches."
+        ),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_V41_PROJECTION_CHUNK_SIZE",
+        section="DeepSeek V4.1",
+        kind="int",
+        default=0,
+        description=(
+            "Maximum rows per projection for V4.1 TP1 INT8 FlashMLA and "
+            "Engram in eager mode. Zero uses the full step."
+        ),
+        getter=_int("VLLM_SAIL_V41_PROJECTION_CHUNK_SIZE", 0),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB",
+        section="DeepSeek V4.1",
+        kind="int",
+        default=0,
+        description=(
+            "Maximum MiB per INT8 MegaMoE symmetric workspace. A positive limit "
+            "uses the DeepGEMM layout and EP-wide available memory to select "
+            "capacity at warmup. Eager forwards balance rows across rounds. "
+            "Keep the manual row cap at zero. Zero disables automatic sizing."
+        ),
+        getter=_int("VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB", 0),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE",
+        section="DeepSeek V4.1",
+        kind="int",
+        default=0,
+        description=(
+            "Cap the INT8 MegaMoE communication workspace per rank in tokens. "
+            "Larger forwards reuse it over synchronized collective rounds. "
+            "Zero allows automatic sizing or the scheduler capacity."
+        ),
+        getter=_int("VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE", 0),
+    ),
     _choice_spec(
         "VLLM_SAIL_MEGA_MOE_MMA_TYPE",
         section="DeepSeek V4.1",
@@ -1003,6 +1057,25 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         description=(
             "Default loading-time FP8 conversion policy when no explicit "
             "`--quantization` argument is supplied."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_OPT_PER_TOKEN_FP8",
+        section="Quantization",
+        default=False,
+        description=(
+            "On Zhenwu M890, use the native row quantizer for contiguous BF16 "
+            "activations with dynamic per-token E4M3 scaling."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_FUSE_SHARED_SILU_FP8",
+        section="Quantization",
+        default=False,
+        description=(
+            "On Zhenwu M890, fuse clamped SwiGLU with per-token FP8 quantization "
+            "for DeepSeek V4/V4.1 shared experts whose down projection accepts "
+            "prequantized activations."
         ),
     ),
     _bool_spec(

@@ -106,7 +106,7 @@ def fake_platform_env(monkeypatch):
     cuda_enum = object()
     calls: list[str] = []
 
-    class NvmlCudaPlatform:
+    class CudaPlatformBase:
         @classmethod
         def import_kernels(cls) -> None:
             calls.append("super.import_kernels")
@@ -137,7 +137,7 @@ def fake_platform_env(monkeypatch):
             )
         ),
         "vllm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
-        "vllm.platforms.cuda": types.SimpleNamespace(NvmlCudaPlatform=NvmlCudaPlatform),
+        "vllm.platforms.cuda": types.SimpleNamespace(CudaPlatformBase=CudaPlatformBase),
         "vllm.platforms.interface": types.SimpleNamespace(
             DeviceCapability=tuple, PlatformEnum=types.SimpleNamespace(CUDA=cuda_enum)
         ),
@@ -206,6 +206,7 @@ def test_custom_ops_lora_init_registers_fakes_once(monkeypatch) -> None:
     )
     fake_torch = types.SimpleNamespace(
         Tensor=object,
+        compiler=types.SimpleNamespace(assume_constant_result=lambda fn: fn),
         ops=types.SimpleNamespace(_ppu_C=fake_ns),
         library=types.SimpleNamespace(register_fake=register_fake),
     )
@@ -228,6 +229,7 @@ def test_custom_ops_lora_init_registers_fakes_once(monkeypatch) -> None:
 def test_custom_ops_lora_init_returns_false_when_ops_missing(monkeypatch) -> None:
     fake_torch = types.SimpleNamespace(
         Tensor=object,
+        compiler=types.SimpleNamespace(assume_constant_result=lambda fn: fn),
         ops=types.SimpleNamespace(_ppu_C=types.SimpleNamespace()),
         library=types.SimpleNamespace(register_fake=lambda name: lambda fn: fn),
     )

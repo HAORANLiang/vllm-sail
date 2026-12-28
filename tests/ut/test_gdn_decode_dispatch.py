@@ -257,15 +257,19 @@ def test_extended_choices_reach_layer_initialization(
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
-def test_pla_checks_activation_dtype_independently_of_fp32_state(gdn_provider, dtype):
+@pytest.mark.parametrize("state_dtype", ["fp32", "bf16"])
+def test_pla_checks_activation_dtype_independently_of_state(
+    gdn_provider, dtype, state_dtype
+):
     f = gdn_provider
     f.config.model_config.dtype = dtype
+    f.config.state_dtype = state_dtype
     # Even with a native kernel registered, its BF16-only path rejects FP32.
     f.torch._C._dispatch_has_kernel_for_dispatch_key = lambda *a: True
     layer = f.layer(None, f.config)
     assert layer.gdn_decode_kernel == ("triton" if dtype == "fp32" else "pla")
     assert bool(f.calls) is (dtype != "fp32")
-    assert layer.get_state_dtype()[1] == "fp32"
+    assert layer.get_state_dtype()[1] == state_dtype
 
 
 @pytest.mark.upstream_source
@@ -294,16 +298,18 @@ def test_explicit_cuda_requires_real_dispatch_kernel(gdn_provider, monkeypatch):
 
 
 @pytest.mark.upstream_source
-def test_explicit_pla_rejects_bf16_state_without_changing_cache_dtype(
+def test_explicit_pla_accepts_bf16_state_without_changing_cache_dtype(
     gdn_provider, monkeypatch
 ):
     f = gdn_provider
     f.config.state_dtype = "bf16"
     monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "pla")
-    with pytest.raises(ValueError, match="float32.*mamba-ssm-cache-dtype"):
-        f.layer(None, f.config)
+    # The pla k_last kernels accept a bf16 state pool (pla >= 1.1.0), so the
+    # explicit request must no longer be rejected.
+    layer = f.layer(None, f.config)
+    assert layer.gdn_decode_kernel == "pla"
     assert f.config.state_dtype == "bf16"
-    assert not f.calls
+    assert f.calls == ["pla probe"]
 
 
 @pytest.mark.upstream_source

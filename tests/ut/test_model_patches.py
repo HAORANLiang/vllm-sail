@@ -73,6 +73,7 @@ EXPECTED_MODULES = {
     "minimax_m3_msa",
     "minimax_m3_ops",
     "moe_marlin_gate",
+    "prefill_eplb",
     "qwen3_fused_quant",
     "qwen3_moe",
     "qwen3_next",
