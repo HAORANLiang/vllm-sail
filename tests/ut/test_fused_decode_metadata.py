@@ -231,6 +231,7 @@ def test_tensor_views_include_offset_and_layout_without_device_reads():
     assert tensor_key(a) != tensor_key(c)
 
 
+@pytest.mark.requires_runtime
 def test_decode_comparison_detects_packed_low_byte_and_fp8_signed_zero():
     torch = pytest.importorskip("torch")
     from tests.e2e.kernels._reference import assert_fused_decode_outputs_equal
