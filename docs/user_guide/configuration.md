@@ -37,6 +37,18 @@ list of runtime backend toggles (`VLLM_SAIL_MOE_BACKEND`,
 `VLLM_SAIL_DENSE_BACKEND`, `VLLM_GDN_DECODE_KERNEL`, `VLLM_SAIL_QSA_KERNEL`,
 DeepGEMM/PLA/DeepSelect/DeepEP switches and fused quantization flags).
 
+On Zhenwu M890, `VLLM_SAIL_OPT_PER_TOKEN_FP8=1` enables the native dynamic
+per-token FP8 quantizer, and `VLLM_SAIL_FUSE_SHARED_SILU_FP8=1` enables fused
+clamped SwiGLU and FP8 quantization for supported DeepSeek shared experts.
+Both are opt-in. Unsupported inputs retain the existing implementation. See
+[Runtime Environment Variables](environment_variables.md) for their settings.
+
+Without a scale upper bound, these kernels follow SGLang's per-token FP8
+rounding: the dense path permits zero scales for zero rows, and fused SwiGLU
+uses a `1e-10` minimum row maximum. This differs from vLLM's default scale
+floor, so enabling these flags is not a bitwise-equivalence guarantee. When
+`scale_ub` is supplied, the quantizer preserves vLLM's bounded-scale behavior.
+
 For example, to request the MoE DeepGEMM backend:
 
 ```bash
@@ -62,12 +74,14 @@ native fused kernel, then Triton.
 An explicit `pla`, `cuda` or `triton` choice overrides that legacy switch for
 GDN decode only. Prefill and KDA retain their existing selection.
 
-PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32 SSM
-state (`--mamba-ssm-cache-dtype float32`) and K=V=128. The resolver preserves
-the configured cache dtype. Direct GDN decode calls with FP32 activations
-fall back to Triton. Explicit backend choices fail at initialization for
-missing dependencies or unsupported static configurations, including `pla`
-with an FP32 model.
+GDN PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32
+or BF16 SSM state pool, and K=V=128. The PLA kernels accumulate in FP32 and
+round on state write-back. BF16 state was verified with PLA >= 1.1.0 on
+Zhenwu M890. KDA PLA decode still requires `--mamba-ssm-cache-dtype float32`.
+The resolver preserves the configured cache dtype. Direct GDN decode calls
+with FP32 activations fall back to Triton. Explicit backend choices fail at
+initialization for missing dependencies or unsupported static configurations,
+including `pla` with an FP32 model.
 
 Native `cuda` requires a real CUDA dispatch implementation. A schema or an
 unsupported-op stub is insufficient. Its fused MTP kernel applies only to
@@ -464,7 +478,35 @@ PR #59 or later and a DeepGEMM-for-sail build with channelwise FP8 einsum.
 
 ### MegaMoE
 
-On Zhenwu M890, select MegaMoE with expert parallelism:
+On Zhenwu-810E, DeepSeek V4 and V4.1 INT8 MegaMoE can use vLLM EPLB.
+For a compatible channelwise INT8 checkpoint, an example with eight
+redundant experts is
+
+```bash
+vllm serve /path/to/deepseek-int8 --tensor-parallel-size 8 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe \
+  --enable-eplb --eplb-config '{"num_redundant_experts":8}'
+```
+
+The routed expert count plus redundant experts must be divisible by the EP
+size, with at most 128 physical experts per rank. Load-time processing
+interleaves INT8 gate/up weights and their FP32 scales once. EPLB moves
+both projections and both scale tensors together in this layout. Restart
+the server to load a new checkpoint. Step5 INT8 still requires EPLB off.
+
+For INT8 MegaMoE with TP=PCP=1 and DBO disabled, set
+`VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB` to a positive per-workspace
+memory ceiling. Keep `VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE` at zero.
+At warmup each EP group uses the lower of this ceiling and half the least
+free device memory. The DeepGEMM layout API determines the aligned row
+capacity. Reserve space separately for model activations and the KV cache.
+All forwards share the same allocation for a given group and geometry.
+Eager execution splits oversized steps into synchronized rounds using the
+largest scheduled row count across ranks. Graph capture requires enough
+space for a full step. Leaving both variables unset retains the normal
+scheduler-sized allocation.
+
+On Zhenwu-M890, use the following command to enable expert parallelism with MegaMoE.
 
 ```bash
 vllm serve /path/to/deepseek-v41 \
