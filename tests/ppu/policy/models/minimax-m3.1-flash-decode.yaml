@@ -9,7 +9,6 @@ accuracy_gate:
   save_per_question: true
 tiers:
   fast_sanity:
-    pr_default: false
     dummy_weights: true
     # DSpark consumes five target hidden states from across the full model.
     layer_override: null

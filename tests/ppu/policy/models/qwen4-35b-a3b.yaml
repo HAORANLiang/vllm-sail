@@ -12,3 +12,12 @@ tiers:
       - TP_cached
       - TP_chunked
       - TP_verify
+  fast_sanity:
+    dummy_weights: true
+    layer_override: auto
+    fallback_full_layers: true
+    cache: enabled
+    probe:
+      prompt: "Compute 6 * 7 and reply with the integer only."
+      max_tokens: 16
+      temperature: 0.0

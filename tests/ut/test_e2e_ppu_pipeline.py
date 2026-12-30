@@ -376,56 +376,53 @@ def test_smoke_workflow_defaults_target_available_m890_runner(
 
 def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
     select = _load_select()
-    default_keys = [
-        item["key"]
-        for item in select.build_recipe_matrix("", "fast_sanity", pr_default=True)[
-            "include"
-        ]
-    ]
-    all_keys = [
-        item["key"]
-        for item in select.build_recipe_matrix("", "fast_sanity", include_all=True)[
-            "include"
-        ]
-    ]
-    assert len(default_keys) == 11
-    assert len(all_keys) == 22
-    assert default_keys == [
-        "deepseek-v4-flash",
-        "deepseek-v4-pro",
-        "deepseek-v4.1-flash",
-        "glm-5.3",
-        "glm-5.3-flash",
-        "kimi-k2.6",
-        "minimax-m3",
-        "minimax-m3.1-flash",
-        "qwen3.8-27b",
-        "qwen3.8-flash-next",
-        "step-5-preview",
-    ] or set(default_keys) == {
-        "deepseek-v4-flash",
-        "deepseek-v4-pro",
-        "deepseek-v4.1-flash",
-        "glm-5.3",
-        "glm-5.3-flash",
-        "kimi-k2.6",
-        "minimax-m3",
-        "minimax-m3.1-flash",
-        "qwen3.8-27b",
-        "qwen3.8-flash-next",
-        "step-5-preview",
+    defaults = select.build_recipe_matrix(
+        "", "fast_sanity", hardware=None, pr_default=True
+    )["include"]
+    assert len(defaults) == 11
+    assert {
+        row["key"]: (row["hardware"], row.get("preset"), row["ppu_count"])
+        for row in defaults
+    } == {
+        "deepseek-v4.1-flash": ("zhenwu_m890", None, 8),
+        "deepseek-v4.1-flash-decode": ("zhenwu_m890", "decode", 8),
+        "deepseek-v4.1-flash-810e": ("zhenwu_810e", "decode_nographs", 8),
+        "glm-5.3-flash": ("zhenwu_m890", None, 2),
+        "glm-5.3-flash-dp-ep": ("zhenwu_m890", "dp_ep_low_latency", 8),
+        "kimi-k3.1-pro-prefill": ("zhenwu_m890", "prefill", 16),
+        "minimax-m3.1-flash": ("zhenwu_m890", None, 8),
+        "minimax-m3.1-flash-decode": ("zhenwu_m890", "decode", 8),
+        "qwen3.8-27b": ("zhenwu_m890", None, 2),
+        "qwen4-35b-a3b": ("zhenwu_m890", None, 1),
+        "step-5-preview": ("zhenwu_m890", None, 8),
     }
+
+    full = select.build_recipe_matrix("all", "fast_sanity", hardware=None)["include"]
+    assert len(full) == 34
     assert (
-        select.build_recipe_matrix("all", "fast_sanity")["include"]
-        == (select.build_recipe_matrix("", "fast_sanity", include_all=True)["include"])
-    )
-    explicit = [
-        item["key"]
-        for item in select.build_recipe_matrix(
-            "glm-5.3-decode,minimax-m3-mxfp4-dp-ep", "fast_sanity"
+        full
+        == select.build_recipe_matrix(
+            "", "fast_sanity", hardware=None, include_all=True
         )["include"]
+    )
+    # Former defaults and four-node Kimi decode remain selectable by name.
+    requested = [
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-810e",
+        "deepseek-v4-pro",
+        "glm-5.3",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3-810e",
+        "qwen3.8-27b-810e",
+        "qwen3.8-flash-next",
+        "kimi-k3.1-pro-decode-ep",
     ]
-    assert explicit == ["glm-5.3-decode", "minimax-m3-mxfp4-dp-ep"]
+    explicit = select.build_recipe_matrix(
+        ",".join(requested), "fast_sanity", hardware=None, pr_default=True
+    )["include"]
+    assert [row["key"] for row in explicit] == requested
+    assert all(row in full and row not in defaults for row in explicit)
     # model_sanity (Nightly) is unaffected by fast_sanity pr_default.
     nightly_keys = {
         item["key"]
@@ -485,7 +482,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
         ),
         (
             ["recipes/models/moonshotai/Kimi-K3.1-Pro.yaml"],
-            [],
+            ["kimi-k3.1-pro-decode-ep", "kimi-k3.1-pro-prefill"],
         ),
     ],
 )
@@ -530,7 +527,7 @@ def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
                 changed_files=[path],
             )["include"]
         }
-        assert dsv41 == default_set | {"deepseek-v4.1-flash-decode"}
+        assert dsv41 == default_set
         assert "deepseek-v4-flash-dp-ep" not in dsv41
 
     minimax = {
@@ -542,10 +539,10 @@ def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
         )["include"]
     }
     assert minimax == default_set | {
+        "minimax-m3",
         "minimax-m3-dp-ep",
         "minimax-m3-mxfp4",
         "minimax-m3-mxfp4-dp-ep",
-        "minimax-m3.1-flash-decode",
     }
 
     for path in (
@@ -563,7 +560,7 @@ def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
         assert glm == default_set | {
             "glm-5.3-decode",
             "glm-5.3-flash-decode",
-            "glm-5.3-flash-dp-ep",
+            "glm-5.3",
         }
 
 
@@ -591,11 +588,9 @@ def test_shared_ep_changes_wake_dp_ep_fast_sanity(path: str) -> None:
     }
     assert selected == core | {
         "deepseek-v4-flash-dp-ep",
-        "deepseek-v4.1-flash-decode",
-        "glm-5.3-flash-dp-ep",
+        "kimi-k3.1-pro-decode-ep",
         "minimax-m3-dp-ep",
         "minimax-m3-mxfp4-dp-ep",
-        "minimax-m3.1-flash-decode",
         "qwen3.8-flash-next-dp8-ep",
     }
 
@@ -632,13 +627,13 @@ def test_selector_cli_recipes_flags(tmp_path: Path) -> None:
         check=True,
     )
     payload_all = json.loads(res_all.stdout.removeprefix("recipe_matrix="))
-    assert len(payload_all["include"]) == 22
+    assert len(payload_all["include"]) == 25
 
     # During rollout, /ci run uses the default branch workflow with the PR selector.
     legacy_argv = [sys.executable, str(SELECT), "--recipes", "", "fast_sanity"]
     assert subprocess.check_output(legacy_argv, text=True) == res_all.stdout
     core_output = subprocess.check_output([*legacy_argv, "--pr-default"], text=True)
-    assert len(json.loads(core_output.removeprefix("recipe_matrix="))["include"]) == 11
+    assert len(json.loads(core_output.removeprefix("recipe_matrix="))["include"]) == 10
 
     res_bad = subprocess.run(
         [sys.executable, str(SELECT), "--recipes", "", "fast_sanity", "--unknown-flag"],

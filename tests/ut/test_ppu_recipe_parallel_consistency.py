@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare single-node CI policies after resolution. Run with -s to see deltas."""
+"""Compare CI policies after resolution. Run with -s to see deltas."""
 
 import json
 import os
@@ -48,16 +48,16 @@ def _serving(resolved, scheduled):
         flags.setdefault(positive, False)
     for axis in (TP, DP, PP, PCP, DCP):
         flags[axis] = int(flags.get(axis, 1))
-    flags[LOCAL_DP] = int(flags.get(LOCAL_DP, flags[DP]))
     flags["--api-server-count"] = resolved["api_server_count"]
 
-    # Single-node CI runs every DP rank locally. EP shares the ranks. The
-    # topology is a capacity bound (DeepSeek TP4 runs on an eight-card node).
-    assert resolved["topology"]["kind"] == "single_node"
-    assert resolved["topology"]["nodes"] == 1
-    assert (
-        flags[DP] == resolved["dp_size"] == resolved["dp_size_local"] == flags[LOCAL_DP]
-    )
+    topology = resolved["topology"]
+    nodes = topology["nodes"]
+    assert int(flags.get("--nnodes", 1)) == nodes
+    # A DP replica can span multiple nodes when TP or PP crosses a node boundary.
+    local_dp = max(flags[DP] // nodes, 1)
+    flags[LOCAL_DP] = int(flags.get(LOCAL_DP, local_dp))
+    assert flags[DP] == resolved["dp_size"]
+    assert flags[LOCAL_DP] == resolved["dp_size_local"] == local_dp
     # DCP reuses ranks, including the full TP x PCP block with PCP enabled.
     assert flags[DCP] > 0
     if flags[PCP] == 1:
@@ -66,8 +66,14 @@ def _serving(resolved, scheduled):
         assert flags[DCP] in {1, flags[PCP], flags[TP] * flags[PCP]}
     world = flags[TP] * flags[DP] * flags[PP] * flags[PCP]
     assert scheduled == resolved["ppu_count"] == world, "ppu_count vs parallel sizes"
-    capacity = resolved["topology"]["devices_per_node"]
-    assert world <= capacity, "parallel sizes exceed devices_per_node"
+    capacity = topology["devices_per_node"]
+    if nodes == 1:
+        assert topology["kind"] == "single_node"
+        assert world <= capacity, "parallel sizes exceed devices_per_node"
+    else:
+        assert resolved["tier"] == "fast_sanity"
+        assert topology["kind"] in {"multi_node", "multi_node_ep"}
+        assert world == nodes * capacity, "multi-node jobs must use the full allocation"
     # A different public endpoint name or unused node capacity does not
     # exercise a different engine. Keep the actual server and runtime env.
     del flags["--served-model-name"]
@@ -211,6 +217,9 @@ def test_selected_parallel_policies(tier, monkeypatch):
     for row in rows:
         case = _case(recipe.REPO_ROOT / row["policy_path"], tier, row["ppu_count"])
         resolved = case[0]
+        if resolved["topology"]["nodes"] > 1:
+            for key in ("nodes", "devices_per_node"):
+                assert row[key] == resolved["topology"][key]
         for key in (
             "hardware",
             "variant",

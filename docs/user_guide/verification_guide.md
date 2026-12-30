@@ -147,7 +147,13 @@ VLLM_SOURCE_ROOT=/path/to/vllm-at-endpoint python -m pytest \
 
 ### Recipe sanity results
 
-The PR recipe job runs every model policy with a `fast_sanity` tier by default.
+General code changes run the default `fast_sanity` policies (10 on Zhenwu M890
+and one on Zhenwu 810E). Related code changes can also select policies with
+`pr_default: false`. Changes limited to model assets run only the affected
+policies. Explicit selection and full runs can include all eligible policies.
+For example, Kimi-K3.1-Pro prefill runs on two M890 nodes by default.
+Its four-node decode case runs on demand with all layers for DSpark.
+
 PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
 Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set

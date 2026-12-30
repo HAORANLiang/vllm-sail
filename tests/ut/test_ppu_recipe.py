@@ -2010,13 +2010,8 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         "", "fast_sanity", hardware="zhenwu_810e", pr_default=True
     )["include"]
     core_keys = {row["key"] for row in pr_core}
-    assert core_keys == {
-        "deepseek-v4-flash-810e",
-        "deepseek-v4.1-flash-810e",
-        "minimax-m3-810e",
-        "qwen3.8-27b-810e",
-    }
-    assert len(pr_810e - core_keys) == 5
+    assert core_keys == {"deepseek-v4.1-flash-810e"}
+    assert len(pr_810e - core_keys) == 8
     nightly = ppu_e2e_select.build_recipe_matrix(
         "", "model_sanity", hardware="zhenwu_810e"
     )["include"]
@@ -4216,7 +4211,7 @@ def test_qwen38_flash_next_tp4_and_dp_ep_recipe_contracts() -> None:
             "", "fast_sanity", pr_default=True
         )["include"]
     }
-    assert "qwen3.8-flash-next" in fast_default_keys
+    assert "qwen3.8-flash-next" not in fast_default_keys
     assert "qwen3.8-flash-next-dp8-ep" not in fast_default_keys
 
     fast_matrix = ppu_e2e_select.build_recipe_matrix(
@@ -4633,6 +4628,31 @@ def test_multinode_fast_sanity_matrix_and_launch(tmp_path, preset, nodes, defaul
     assert "{node_rank}" in resolved["flags"]
 
 
+def test_qwen4_fast_sanity_uses_official_fp8_baseline():
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "Qwen/Qwen4-35B-A3B.yaml",
+        policy_path=POLICY_DIR / "models/qwen4-35b-a3b.yaml",
+        tier="fast_sanity",
+    )
+    flags = _flag_values(resolved["flags"])
+    assert resolved["hf_model_id"] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert flags["--tensor-parallel-size"] == "1"
+    assert "--speculative-config" not in flags
+
+
+def test_kimi_decode_fast_sanity_preserves_dspark_target_layers():
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "moonshotai/Kimi-K3.1-Pro.yaml",
+        policy_path=POLICY_DIR / "models/kimi-k3.1-pro-decode-ep.yaml",
+        tier="fast_sanity",
+    )
+    flags = _flag_values(resolved["flags"])
+    assert resolved["layer_override"] is None
+    assert flags["--load-format"] == "dummy"
+    assert json.loads(flags["--speculative-config"])["method"] == "dspark"
+    assert "--use-replayssm" in flags
+
+
 def test_kimi_prefill_810e_keeps_default_pp_transport():
     resolved = ppu_recipe.resolve_recipe(
         ROOT / "recipes/models/moonshotai/Kimi-K3.1-Pro.yaml",
@@ -4663,7 +4683,7 @@ def test_multinode_fast_sanity_limits_and_frontend():
 def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Both tiers cover GLM-5.3 prefill and decode. Only prefill is PR-default.
+    # Both GLM-5.3 presets stay available on demand and in Nightly.
     fast_checked = ppu_e2e_select.build_recipe_matrix(
         "", "fast_sanity", include_all=True
     )["include"]
@@ -4678,7 +4698,7 @@ def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
             "", "fast_sanity", pr_default=True
         )["include"]
     }
-    assert "glm-5.3" in fast_default_keys
+    assert "glm-5.3" not in fast_default_keys
     assert "glm-5.3-decode" not in fast_default_keys
 
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
@@ -4727,7 +4747,7 @@ def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
             "", "fast_sanity", pr_default=True
         )["include"]
     }
-    assert "glm-5.3" in default_selected_keys
+    assert "glm-5.3" not in default_selected_keys
     assert "glm-5.3-decode" not in default_selected_keys
     assert "glm-5.3-decode-ep" in default_selected_keys
     assert not ({"glm-5.3-pd-prefill", "glm-5.3-810e"} & default_selected_keys)

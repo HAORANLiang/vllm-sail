@@ -1,0 +1,17 @@
+schema_version: ppu-test-policy/v1
+model_id: moonshotai/Kimi-K3.1-Pro
+recipe: recipes/models/moonshotai/Kimi-K3.1-Pro.yaml
+hardware: zhenwu_m890
+tiers:
+  fast_sanity:
+    pr_default: false
+    preset: decode_ep
+    dummy_weights: true
+    # DSpark needs hidden states from target layers 76, 80, 84, 88 and 92.
+    layer_override: null
+    fallback_full_layers: true
+    cache: enabled
+    probe:
+      prompt: "Compute 6 * 7 and reply with the integer only."
+      max_tokens: 16
+      temperature: 0.0
