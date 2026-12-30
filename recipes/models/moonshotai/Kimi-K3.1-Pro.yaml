@@ -117,6 +117,8 @@ presets:
       zhenwu_m890:
         env:
           VLLM_SAIL_SPARSE_MLA_FP8_PREFILL: "1"
+          # Use PCCL for pipeline transfers until PP copy engines support SAIL IMEX (#833).
+          VLLM_PP_TRANSPORT: "nccl"
   decode_ep:
     select:
       features:

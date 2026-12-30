@@ -37,13 +37,16 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from ppu_fast_sanity_cluster import PROBE_BUDGET, FastSanityCluster  # noqa: E402
 from ppu_recipe import (  # noqa: E402
     SINGLE_NODE_MAX_DEVICES_BY_HARDWARE,
     ValidationError,
     _validate_resolved_topology_and_placeholders,
+    check_fast_sanity_compatibility,
     check_single_node_sanity_compatibility,
     infer_fast_sanity_layer_override,
     redact_and_verify_public_payload,
+    render_fast_sanity_node,
     resolve_local_checkpoint_dir,
     resolve_recipe,
     validate_paths,
@@ -134,10 +137,10 @@ def _stop_server(
     *,
     grace_s: float = 30.0,
     sig_state: dict[str, bool] | None = None,
-) -> None:
-    """Stop vLLM server and all surviving workers in its process group."""
+) -> bool:
+    """Stop the server group and report whether termination was confirmed."""
     if proc is None:
-        return
+        return True
     started = time.monotonic()
     deadline = started + grace_s
     # start_new_session=True sets pgid == proc.pid; workers may outlive the leader.
@@ -165,15 +168,19 @@ def _stop_server(
             pass
 
     # Unconditionally SIGKILL the process group even if leader already exited.
+    killed = True
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+    except ProcessLookupError:
         pass
+    except OSError:
+        killed = False
 
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        pass
+        return False
+    return killed
 
 
 def _install_sigterm_guard(state: dict[str, bool]) -> Any:
@@ -222,6 +229,8 @@ def _wait_server_ready(
     port: int,
     expected_served_name: str,
     timeout: int,
+    cluster: FastSanityCluster | None = None,
+    label: str = "",
 ) -> float:
     t0 = time.monotonic()
     deadline = t0 + timeout
@@ -239,6 +248,8 @@ def _wait_server_ready(
             text = log_path.read_text(encoding="utf-8", errors="replace")
             if FATAL_RE.search(text):
                 raise RuntimeError(f"fatal error in vllm serve log:\n{text[-2500:]}")
+        if cluster:
+            cluster.check_workers(label)
         if _probe_ready(port, expected_served_name):
             return round(time.monotonic() - t0, 3)
         time.sleep(3)
@@ -698,7 +709,7 @@ def _resolve_runner_device_budget(
     max_devices: int | None = None,
     env: Mapping[str, str] | None = None,
 ) -> int | None:
-    """Resolve single-node job device quota; explicit max_devices overrides hardware default, never narrower job/visible limits."""
+    """Resolve per-node job device quota; explicit max_devices overrides hardware default, never narrower job/visible limits."""
     limits: list[int] = []
     if max_devices is not None:
         if type(max_devices) is not int or max_devices <= 0:
@@ -742,6 +753,7 @@ def _launch_resolved_server(
     log_path: Path,
     model_dir: Path | None = None,
     max_devices: int | None = None,
+    cluster: FastSanityCluster | None = None,
 ) -> subprocess.Popen[bytes]:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in resolved.get("server_env", {}).items()})
@@ -753,9 +765,12 @@ def _launch_resolved_server(
     eff_max_devices = _resolve_runner_device_budget(
         resolved, max_devices=max_devices, env=env
     )
-    incompat_reason = check_single_node_sanity_compatibility(
-        resolved, max_devices=eff_max_devices, base_env=env
+    check = (
+        check_fast_sanity_compatibility
+        if cluster
+        else check_single_node_sanity_compatibility
     )
+    incompat_reason = check(resolved, max_devices=eff_max_devices, base_env=env)
     if incompat_reason is not None:
         raise ValidationError(
             f"launch_resolved_server requires OpenAI HTTP server: {incompat_reason}"
@@ -768,11 +783,23 @@ def _launch_resolved_server(
         hub_root = str(model_dir.parent.parent.parent)
         env["HF_HUB_CACHE"] = hub_root
         env["HUGGINGFACE_HUB_CACHE"] = hub_root
+    argv = resolved["argv"]
+    if cluster:
+        argv, node_env = render_fast_sanity_node(
+            resolved,
+            node_rank=cluster.rank,
+            master_addr=cluster.master_addr,
+            master_port=cluster.master_port,
+        )
+        env.update(node_env)
+        # cluster-run ranks identify nodes. vLLM sets process ranks itself.
+        for key in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE"):
+            env.pop(key, None)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = log_path.open("w", encoding="utf-8")
     try:
         return subprocess.Popen(
-            resolved["argv"],
+            argv,
             start_new_session=True,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
@@ -797,8 +824,11 @@ def _attempt_fast_sanity_once(
     results_dir: Path,
     label: str,
     max_devices: int | None = None,
+    cluster: FastSanityCluster | None = None,
 ) -> dict[str, Any]:
     base_name = f"recipe-{label}-{secrets.token_hex(4)}"
+    if cluster:
+        base_name, port = cluster.broadcast(f"{label}/target", (base_name, port))
     resolved = resolve_recipe(
         recipe_path,
         policy_path=policy_path,
@@ -814,6 +844,17 @@ def _attempt_fast_sanity_once(
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
+    # A worker may lose the result broadcast. Keep a complete local attempt
+    # so that it can still report a synchronization failure and exit cleanly.
+    attempt = {
+        "mode": label,
+        "layer_override": layer_override,
+        "status": "pass",
+        "cold_start_s": 0.0,
+        "eval_s": 0.0,
+        "config_digest": resolved["config_digest"],
+        "ppu_count": resolved["ppu_count"],
+    }
     with _sigterm_cleanup_guard() as sig_state:
         try:
             _record_phase("server_startup")
@@ -824,31 +865,32 @@ def _attempt_fast_sanity_once(
                     log_path=log_path,
                     model_dir=model_dir,
                     max_devices=max_devices,
+                    cluster=cluster,
                 )
             finally:
                 sig_state["cleaning_up"] = False
             if sig_state["terminated"]:
                 raise SystemExit(128 + signal.SIGTERM)
+            if cluster and cluster.rank:
+                cluster.serve_until_stop(label, proc, ready_timeout + PROBE_BUDGET)
+                return attempt
             cold_start_s = _wait_server_ready(
                 proc,
                 log_path,
                 port=port,
                 expected_served_name=base_name,
                 timeout=ready_timeout,
+                cluster=cluster,
+                label=label,
             )
             _record_phase("chat_probe")
             t_eval0 = time.monotonic()
             probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
-            attempt = {
-                "mode": label,
-                "layer_override": layer_override,
-                "status": "pass",
-                "cold_start_s": cold_start_s,
-                "eval_s": round(time.monotonic() - t_eval0, 3),
-                "config_digest": resolved["config_digest"],
-                "ppu_count": resolved["ppu_count"],
-                "probe": probe_res,
-            }
+            attempt.update(
+                cold_start_s=cold_start_s,
+                eval_s=round(time.monotonic() - t_eval0, 3),
+                probe=probe_res,
+            )
             if "long_prefill_tokens" in probe:
                 attempt["long_prefill"] = _send_long_prefill_probe(
                     port=port,
@@ -872,22 +914,23 @@ def _attempt_fast_sanity_once(
                         "elapsed_s": round(time.monotonic() - t_stream, 3),
                     }
                 attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
+            if cluster and proc.poll() is not None:
+                raise RuntimeError("Primary server exited during Fast Sanity probes")
             return attempt
         except Exception as exc:
-            elapsed = round(time.monotonic() - t_start, 3)
-            return {
-                "mode": label,
-                "layer_override": layer_override,
-                "status": "fail",
-                "cold_start_s": elapsed,
-                "eval_s": 0.0,
-                "config_digest": resolved["config_digest"],
-                "ppu_count": resolved["ppu_count"],
-                "error": _sanitize_error_text(str(exc)),
-            }
+            if "probe" not in attempt:
+                attempt["cold_start_s"] = round(time.monotonic() - t_start, 3)
+            attempt.update(status="fail", error=_sanitize_error_text(str(exc)))
+            return attempt
         finally:
-            sig_state["cleaning_up"] = True
-            _stop_server(proc, sig_state=sig_state)
+            try:
+                if cluster and not sig_state["terminated"]:
+                    cluster.stop(label, attempt["status"] == "fail")
+            finally:
+                sig_state["cleaning_up"] = True
+                stopped = _stop_server(proc, sig_state=sig_state)
+                if cluster and stopped is False:
+                    cluster.sync_error = "local server cleanup"
 
 
 def run_fast_sanity(
@@ -934,20 +977,28 @@ def run_fast_sanity(
     eff_max_devices = _resolve_runner_device_budget(
         base_resolved, max_devices=max_devices, env=effective_env
     )
-    incompat_reason = check_single_node_sanity_compatibility(
+    incompat_reason = check_fast_sanity_compatibility(
         base_resolved, max_devices=eff_max_devices, base_env=effective_env
     )
     if incompat_reason is not None:
         raise ValidationError(
             f"run_fast_sanity requires OpenAI HTTP server: {incompat_reason}"
         )
+    topology = base_resolved.get("topology", {})
+    nodes = topology.get("nodes", 1)
+    if os.environ.get("PPU_CI_RECIPE_NODES", str(nodes)) != str(nodes):
+        raise ValidationError("Fast Sanity recipe differs from scheduled node count")
+    try:
+        cluster = FastSanityCluster.connect(topology, port) if nodes > 1 else None
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     model_dir = resolve_local_checkpoint_dir(
         base_resolved["resolved_model"], env=effective_env
     )
     layer_inference: dict[str, Any] | None = None
     effective_layers: int | None
     if configured_layers == "auto":
-        if layer_mode == "full":
+        if layer_mode == "full" or (cluster and cluster.rank):
             effective_layers = None
         else:
             layer_inference = infer_fast_sanity_layer_override(
@@ -959,29 +1010,41 @@ def run_fast_sanity(
             int(configured_layers) if configured_layers is not None else None
         )
 
-    attempts: list[dict[str, Any]] = []
-    if layer_mode in {"auto", "2l", "both"} and (
-        effective_layers is not None or layer_mode in {"2l", "both"}
-    ):
-        two_l = int(effective_layers if effective_layers is not None else 2)
-        res_2l = _attempt_fast_sanity_once(
+    if cluster:
+        effective_layers = cluster.broadcast("layers", effective_layers)
+
+    def run_attempt(label: str, layers: int | None, http_port: int):
+        result = _attempt_fast_sanity_once(
             recipe_path=recipe_path,
             policy_path=policy_path,
             variant=eff_variant,
             preset=preset,
             assets_map=assets_map,
             model_dir=model_dir,
-            port=port,
+            port=http_port,
             ready_timeout=ready_timeout,
-            layer_override=two_l,
+            layer_override=layers,
             probe=probe,
             results_dir=results_dir,
-            label="fast_2l",
+            label=label,
             max_devices=max_devices,
+            cluster=cluster,
         )
-        attempts.append(res_2l)
+        if cluster:
+            # Every node has stopped its local process group before a retry.
+            return cluster.collect(
+                label, results_dir / f"vllm_serve_{label}.log", result
+            )
+        return result
+
+    attempts: list[dict[str, Any]] = []
+    if layer_mode in {"auto", "2l", "both"} and (
+        effective_layers is not None or layer_mode in {"2l", "both"}
+    ):
+        two_l = int(effective_layers if effective_layers is not None else 2)
+        attempts.append(run_attempt("fast_2l", two_l, port))
     did_fallback = False
-    if (
+    run_full = (
         layer_mode in {"full", "both"}
         or not attempts
         or (
@@ -989,7 +1052,7 @@ def run_fast_sanity(
             and fallback_full
             and attempts[-1]["status"] != "pass"
             and (
-                "stream_probe" not in attempts[-1]
+                attempts[-1].get("stream_probe", {}).get("status") != "fail"
                 or (
                     dummy_weights
                     and attempts[-1].get("layer_override") is not None
@@ -998,24 +1061,12 @@ def run_fast_sanity(
                 )
             )
         )
-    ):
+    )
+    if run_full and cluster and attempts:
+        run_full = cluster.confirm_retry(attempts[-1])
+    if run_full:
         did_fallback = bool(attempts) and layer_mode == "auto"
-        res_full = _attempt_fast_sanity_once(
-            recipe_path=recipe_path,
-            policy_path=policy_path,
-            variant=eff_variant,
-            preset=preset,
-            assets_map=assets_map,
-            model_dir=model_dir,
-            port=port + (1 if attempts else 0),
-            ready_timeout=ready_timeout,
-            layer_override=None,
-            probe=probe,
-            results_dir=results_dir,
-            label="fast_full",
-            max_devices=max_devices,
-        )
-        attempts.append(res_full)
+        attempts.append(run_attempt("fast_full", None, port + int(bool(attempts))))
 
     terminal_attempts = [attempts[-1]] if did_fallback else attempts
     stream_failure = next(
@@ -1026,11 +1077,21 @@ def run_fast_sanity(
         ),
         None,
     )
-    final_attempt = stream_failure or next(
-        (item for item in terminal_attempts if item["status"] == "pass"),
-        terminal_attempts[-1],
+    last = terminal_attempts[-1]
+    worker_failure = (
+        last if last.get("sync_failed") or last.get("worker_failed") else None
     )
-    if stream_failure is not None:
+    final_attempt = (
+        worker_failure
+        or stream_failure
+        or next(
+            (item for item in terminal_attempts if item["status"] == "pass"),
+            terminal_attempts[-1],
+        )
+    )
+    if worker_failure:
+        _record_phase("worker_failed")
+    elif stream_failure is not None:
         _record_phase(stream_failure["error"])
     summary = {
         "tier": "fast_sanity",
@@ -1048,6 +1109,8 @@ def run_fast_sanity(
         },
         "attempts": attempts,
     }
+    if cluster and cluster.rank:
+        return summary
     if layer_inference is not None:
         summary["layer_inference"] = layer_inference
     if "probe" in final_attempt:
@@ -1537,7 +1600,11 @@ def main(argv: list[str] | None = None) -> int:
             post_ready_sleep=args.post_ready_sleep,
             max_devices=args.max_devices,
         )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if (
+        os.environ.get("PPU_CI_RECIPE_NODES", "1") == "1"
+        or os.environ.get("NODE_RANK") == "0"
+    ):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["status"] == "pass" else 1
 
 

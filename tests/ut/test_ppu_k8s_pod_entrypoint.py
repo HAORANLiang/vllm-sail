@@ -740,6 +740,136 @@ def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
     assert mounts == expected
 
 
+@pytest.mark.parametrize("external", [True, False])
+def test_fast_sanity_scopes_external_draft_cache_and_checkpoint(tmp_path, external):
+    dataset = tmp_path.resolve() / "datasets"
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text().replace("/nas_aisw/datasets", str(dataset))
+    )
+    job = tmp_path / "probe"
+    job.mkdir()
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "TIER": "fast_sanity",
+        "MODEL_ID": "moonshotai/Kimi-K3.1-Pro",
+        "DRAFT_MODEL_ID": "Inferact/Kimi-K3.1-Pro-DSpark",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
+        "PPU_CI_RECIPE_NODES": "4",
+        "ART_NONCE": ART_NONCE,
+        "PR_CANDIDATE": "true",
+        "MOUNT_JOB_NAME": job.name,
+        "MOUNT_LOG_DIR": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+    }
+    hub = dataset / "hf_cache/hub"
+    model = hub / "models--moonshotai--Kimi-K3.1-Pro"
+    draft = hub / "models--Inferact--Kimi-K3.1-Pro-DSpark"
+    for cache in (model, draft):
+        (cache / "refs").mkdir(parents=True)
+        (cache / "refs/main").write_text("main")
+        (cache / "snapshots").mkdir()
+    (model / "snapshots/main").mkdir()
+    snapshot = draft / "snapshots/main"
+    probe = ["bash", script, "recipe-mount-probe"]
+    # Never silently drop a missing draft, or bind another cache via a symlink.
+    assert subprocess.run(probe, env=env).returncode == 2
+    snapshot.symlink_to(model)
+    assert subprocess.run(probe, env=env).returncode == 2
+    snapshot.unlink()
+    mounts = [Path("/nas_aisw/vllmci_dgcache"), model, draft]
+    if external:
+        checkpoint = dataset / "checkpoints/draft"
+        checkpoint.mkdir(parents=True)
+        snapshot.symlink_to(checkpoint)
+        mounts.append(checkpoint)
+    else:
+        snapshot.mkdir()
+    receipt = subprocess.check_output(probe, env=env, text=True)
+    logs = job / "monitor.log"
+    resolve = ["bash", script, "recipe-fast-mounts"]
+    logs.write_text(f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} -\n")
+    assert subprocess.run(resolve, env=env).returncode == 2
+    assert not output.exists()
+    logs.write_text("".join(f"[worker-0] {line}\n" for line in receipt.splitlines()))
+    subprocess.run(resolve, env=env, check=True)
+    mounts.extend([Path("/dev/alixpu-caps-imex-channels"), Path("/dev/infiniband")])
+    assert output.read_text().splitlines() == [
+        "m890_multinode=true",
+        "volumes=" + ",".join(f"{path}:{path}:ro" for path in mounts),
+    ]
+
+
+@pytest.mark.parametrize("hardware", ["zhenwu_m890", "zhenwu_810e"])
+@pytest.mark.parametrize("nodes", ["1", "2", "3", "4", "5", "invalid"])
+def test_fast_sanity_device_mounts_only_for_m890_multinode(tmp_path, hardware, nodes):
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "PR_CANDIDATE": "false",
+        "PPU_CI_RECIPE_HARDWARE": hardware,
+        "PPU_CI_RECIPE_NODES": nodes,
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", ENTRYPOINT, "recipe-fast-mounts"], env=env, check=True)
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    enabled = hardware == "zhenwu_m890" and nodes in {"2", "3", "4"}
+    assert (values.get("m890_multinode") == "true") == enabled
+    for device in ("/dev/alixpu-caps-imex-channels", "/dev/infiniband"):
+        assert values["volumes"].split(",").count(f"{device}:{device}:ro") == int(
+            enabled
+        )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fast_sanity_checks_each_worker_and_packs_only_rank_zero(tmp_path, rank):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
+    _install_fake_torch(tmp_path, bin_dir, host_device_count=8)
+    src = staged / ".ppu-test-source-100-1"
+    _write_exec(
+        src / "scripts/ci/ppu_e2e_recipe_sanity.sh",
+        'echo "$NODE_RANK $CUDA_VISIBLE_DEVICES $PCCL_MNNVL_ENABLE" > "$RESULTS_DIR/rank.txt"\n',
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": src.name,
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "8",
+        "PPU_CI_RECIPE_NODES": "2",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "PPU_CI_HF_HOME": str(tmp_path),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+        "TIER": "fast_sanity",
+        "MODEL_ID": "org/model",
+        "RECIPE_PATH": "recipe",
+        "POLICY_PATH": "policy",
+        "NNODES": "2",
+        "NPROC_PER_NODE": "8",
+        "NODE_RANK": str(rank),
+        "MASTER_ADDR": "worker-0.test",
+        "MASTER_PORT": "29500",
+    }
+    command = ["bash", ENTRYPOINT, "recipe-sanity"]
+    for key, value in (("NNODES", "1"), ("NPROC_PER_NODE", "16"), ("NODE_RANK", "2")):
+        result = subprocess.run(command, env={**env, key: value}, capture_output=True)
+        assert result.returncode == 2 and b"Invalid multi-node" in result.stderr
+    stdout = subprocess.check_output(command, env=env, text=True)
+    meta = f"{rank} {env['CUDA_VISIBLE_DEVICES']} 1\n"
+    assert (root / "artifacts/rank.txt").read_text() == meta
+    if rank == 0:
+        assert _extract_stdout_bundle(stdout)["rank.txt"] == meta.encode()
+    else:
+        assert "SAIL_K8S_ARTIFACT_BUNDLE" not in stdout
+
+
 @pytest.mark.parametrize("hardware", ["zhenwu_m890", "zhenwu_810e"])
 def test_pr_fast_sanity_policy_mounts(tmp_path, hardware):
     from scripts.ci.ppu_e2e_select import build_recipe_matrix

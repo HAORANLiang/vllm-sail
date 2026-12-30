@@ -269,13 +269,25 @@ def _recipe_entries(
                 if max_devices is not None
                 else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
             )
-            incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
+            check_compatibility = (
+                ppu_recipe.check_fast_sanity_compatibility
+                if tier == "fast_sanity"
+                else ppu_recipe.check_single_node_sanity_compatibility
+            )
+            incompat_reason = check_compatibility(
                 resolved, hardware=hardware, max_devices=eff_max_devices
             )
             if incompat_reason is not None:
                 if requested:
                     raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
                 continue
+            if tier == "fast_sanity" and resolved["topology"]["nodes"] > 1:
+                schedule = {
+                    "nodes": resolved["topology"]["nodes"],
+                    "devices_per_node": resolved["topology"]["devices_per_node"],
+                }
+                if resolved.get("draft_hf_model_id"):
+                    schedule["draft_model_id"] = resolved["draft_hf_model_id"]
             key = slug
             if (
                 tier == "light_perf"

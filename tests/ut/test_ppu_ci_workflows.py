@@ -1249,6 +1249,14 @@ def test_fast_sanity_resolves_worker_mounts_before_staging_candidate_code():
         == worker["env"]["SAIL_K8S_TRUSTED_REL"]
         == "${{ steps.runtime.outputs.trusted_host_rel }}"
     )
+    assert (
+        probe["env"]["DRAFT_MODEL_ID"]
+        == mounts["env"]["DRAFT_MODEL_ID"]
+        == worker["env"]["DRAFT_MODEL_ID"]
+        == "${{ matrix.model.draft_model_id }}"
+    )
+    assert probe["with"]["nnodes"] == 0
+    assert probe["with"]["nproc_per_node"] == 1
     before = steps[: steps.index(probe)]
     assert find_step(before, id="verify-trusted")
     assert [s["id"] for s in checkouts({"steps": before})] == ["host-checkout"]
@@ -1261,6 +1269,23 @@ def test_fast_sanity_resolves_worker_mounts_before_staging_candidate_code():
     )
     assert mounts["run"].endswith(" recipe-fast-mounts")
     assert worker["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    for key in ("PPU_CI_RECIPE_HARDWARE", "PPU_CI_RECIPE_NODES"):
+        assert mounts["env"][key] == worker["env"][key]
+
+
+def test_fast_sanity_privilege_and_rack_policy_follow_m890_worker_mounts():
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    probe = find_step(steps, id="mount-probe")["with"]
+    assert "container_options" not in probe
+    assert "rack_policy" not in probe
+    worker = find_step(steps, id="recipe")["with"]
+    options = yaml.safe_load(worker["container_options"])
+    for mounted in ("", "false", "true"):
+        ctx = {"steps.mounts.outputs.m890_multinode": mounted}
+        assert expression(options["privileged"], ctx) is (mounted == "true")
+        assert expression(worker["rack_policy"], ctx) == (
+            "same" if mounted == "true" else ""
+        )
 
 
 def test_mount_probe_public_reason_allowlist(tmp_path):
@@ -5513,7 +5538,14 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 
     output = tmp_path / "github-output"
     rows = [
-        {"key": "glm-5.3", "hardware": "zhenwu_m890"},
+        {
+            "key": "kimi-k3.1-pro-decode",
+            "hardware": "zhenwu_m890",
+            "nodes": 4,
+            "devices_per_node": 8,
+            "ppu_count": 32,
+            "draft_model_id": "Inferact/Kimi-K3.1-Pro-DSpark",
+        },
         {"key": "qwen3.8-27b-810e", "hardware": "zhenwu_810e"},
     ]
     valid = (
@@ -5563,6 +5595,23 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         assert not bad_out.exists()
 
 
+@pytest.mark.parametrize("nodes", [None, 1, 2, 3, 4])
+def test_fast_sanity_scheduling_budget_by_node_count(nodes):
+    job = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
+    worker = find_step(job["steps"], id="recipe")["with"]
+    probe = find_step(job["steps"], id="mount-probe")["with"]
+    ctx = {} if nodes is None else {"matrix.model.nodes": nodes}
+    queue = expression(worker["timeout_minutes"], ctx)
+    execution = worker["execution_timeout_minutes"]
+    budget = expression(job["timeout-minutes"], ctx)
+    assert execution == 45
+    if nodes in (None, 1):
+        assert (queue, budget) == (60, 120)
+    else:
+        assert queue == 180
+        assert budget >= queue + execution + probe["timeout_minutes"] + 15
+
+
 def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallelism(
     tmp_path,
 ):
@@ -5573,12 +5622,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     worker = next(step for step in sanity["steps"] if step.get("id") == "recipe")
     assert worker["env"]["TIER"] == "fast_sanity"
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
-    assert sanity["timeout-minutes"] == 120
-    assert (
-        int(worker["with"]["timeout_minutes"])
-        + int(worker["with"]["execution_timeout_minutes"])
-        < sanity["timeout-minutes"]
-    )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board in (
         ("zhenwu_m890", "ZW-M890P"),
@@ -6604,7 +6647,21 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert "REUSE_PLAN" in with_cfg["command"]
             assert job["strategy"]["fail-fast"] is False
         else:
-            assert with_cfg["nnodes"] == 0
+            if fast:
+                env = cluster_step["env"]
+                assert with_cfg["nproc_per_node"] == env["PPU_CI_DEVICE_COUNT"]
+                for nodes, cards in ((1, 2), (1, 16), (2, 8), (4, 8)):
+                    ctx = {"matrix.model.ppu_count": nodes * cards}
+                    if nodes > 1:
+                        ctx["matrix.model.nodes"] = nodes
+                        ctx["matrix.model.devices_per_node"] = cards
+                    assert int(expression(with_cfg["nnodes"], ctx)) == (
+                        0 if nodes == 1 else nodes
+                    )
+                    assert expression(env["PPU_CI_RECIPE_NODES"], ctx) == nodes
+                    assert expression(env["PPU_CI_DEVICE_COUNT"], ctx) == cards
+            else:
+                assert with_cfg["nnodes"] == 0
             assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
             assert int(with_cfg["execution_timeout_minutes"]) > 0
         if filename == "_ppu-recipe-fast-sanity.yaml":
@@ -6621,6 +6678,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         timeout = with_cfg["timeout_minutes"]
         if mode == "upstream-reuse":
             timeout = expression(timeout, {"inputs.pr_mode": True})
+        elif fast:
+            timeout = expression(timeout, {})
         assert int(timeout) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg

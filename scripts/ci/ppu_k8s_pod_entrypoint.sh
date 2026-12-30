@@ -14,32 +14,32 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
             "$1" != */ && "$1" != *//* && "$1/" != *'/../'* && "$1/" != *'/./'* ]]
     }
 
-    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
-        [[ "${MODEL_ID:-}" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || {
+    cache_for_model() {
+        local id=$1
+        [[ "$id" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$id" != *..* ]] || {
             echo 'Invalid mount probe input' >&2
             exit 2
         }
-        model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
+        printf '%s/hub/models--%s' "$hf_home" "${id//\//--}"
+    }
+
+    draft_cache=''
+    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
+        model_cache=$(cache_for_model "${MODEL_ID:-}")
+        if [[ -n "${DRAFT_MODEL_ID:-}" ]]; then
+            draft_cache=$(cache_for_model "$DRAFT_MODEL_ID")
+            [[ "$draft_cache" != "$model_cache" ]] || exit 2
+        fi
     fi
 
     # cluster-run mounts NAS roots read-only. The trusted probe resolves
-    # any extra checkpoint mount before candidate code is staged.
-    if [[ "$mode" == recipe-mount-probe ]]; then
-        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
-            echo 'Invalid mount probe input' >&2
-            exit 2
-        }
-        rev=''
-        catalog_only=false
-        if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
-            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
-            exit 2
-        fi
+    # target and draft checkpoint mounts before candidate code is staged.
+    probe_snapshot() {
+        local model_cache=$1 rev='' snapshot catalog_only=false valid_revision=false
         # Local Hub snapshots may use a single-component alias instead of a SHA.
         { IFS= read -r rev < "$model_cache/refs/main" || true; } 2>/dev/null
         rev="${rev#"${rev%%[![:space:]]*}"}"
         rev="${rev%"${rev##*[![:space:]]}"}"
-        valid_revision=false
         if [[ "$rev" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && "$rev" != *..* ]]; then
             valid_revision=true
         fi
@@ -53,7 +53,8 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
                     exit 2
                 fi
             fi
-        elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
+        elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && "$model_cache" != "$draft_cache" &&
+                ! -e "$model_cache" && ! -L "$model_cache" ]]; then
             catalog_only=true
             SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
             if ! snapshot=$(python3 -I -B - "$MODEL_ID" "${dataset_root}/checkpoints" "${SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" <<'PY'
@@ -120,9 +121,38 @@ PY
         if [[ "${TIER:-}" == fast_sanity && "$catalog_only" == true ]]; then
             snapshot="catalog:$snapshot"
         fi
+        printf '%s' "$snapshot"
+    }
+
+    if [[ "$mode" == recipe-mount-probe ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
+            echo 'Invalid mount probe input' >&2
+            exit 2
+        }
+        if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
+            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
+            exit 2
+        fi
+        snapshot=$(probe_snapshot "$model_cache")
+        if [[ -n "$draft_cache" ]]; then
+            [[ "${TIER:-}" == fast_sanity ]] || exit 2
+            draft_snapshot=$(probe_snapshot "$draft_cache")
+            printf 'PPU_RECIPE_DRAFT_MOUNT %s %s\n' "$ART_NONCE" "$draft_snapshot"
+        fi
         printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
         exit 0
     fi
+
+    read_mount() {
+        local prefix="[worker-0] $1 ${ART_NONCE} " snapshot
+        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
+            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
+            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "${snapshot#catalog:}"; }; then
+            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
+            exit 2
+        fi
+        printf '%s' "$snapshot"
+    }
 
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
     [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
@@ -130,13 +160,7 @@ PY
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
         log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
-        prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
-        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
-            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
-            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "${snapshot#catalog:}"; }; then
-            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
-            exit 2
-        fi
+        snapshot=$(read_mount PPU_RECIPE_MOUNT)
         if [[ "$mode" == recipe-fast-mounts ]]; then
             volumes="${dg_cache_root}:${dg_cache_root}:ro"
             if [[ "$snapshot" == catalog:* ]]; then
@@ -151,6 +175,23 @@ PY
         if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
+        if [[ -n "$draft_cache" ]]; then
+            draft_snapshot=$(read_mount PPU_RECIPE_DRAFT_MOUNT)
+            [[ "$draft_snapshot" != catalog:* ]] || exit 2
+            volumes+=",${draft_cache}:${draft_cache}:ro"
+            if [[ "$draft_snapshot" != - && "$draft_snapshot" != "$snapshot" ]]; then
+                volumes+=",${draft_snapshot}:${draft_snapshot}:ro"
+            fi
+        fi
+    fi
+    # Only M890 multi-node workers require the IMEX and RDMA device directories.
+    # A missing read-only hostPath would prevent the pod from starting on 810E.
+    if [[ "$mode" == recipe-fast-mounts && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+          "${PPU_CI_RECIPE_NODES:-1}" =~ ^[2-4]$ ]]; then
+        for device_dir in /dev/alixpu-caps-imex-channels /dev/infiniband; do
+            volumes+=",${device_dir}:${device_dir}:ro"
+        done
+        printf 'm890_multinode=true\n' >> "${GITHUB_OUTPUT:?}"
     fi
     for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
@@ -199,6 +240,18 @@ if [[ ! "${PPU_CI_DEVICE_COUNT}" =~ ^[1-9][0-9]?$ ]] ||
     (( PPU_CI_DEVICE_COUNT > max_device_count )); then
     echo "PPU_CI_DEVICE_COUNT must be between 1 and ${max_device_count}" >&2
     exit 2
+fi
+if [[ "$mode" == recipe-sanity && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
+    [[ "${TIER:-}" == fast_sanity && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+       "$PPU_CI_RECIPE_NODES" =~ ^[2-4]$ && "${NNODES:-}" == "$PPU_CI_RECIPE_NODES" &&
+       "${NPROC_PER_NODE:-}" == "$PPU_CI_DEVICE_COUNT" &&
+       "${NODE_RANK:-}" =~ ^[0-3]$ && "$NODE_RANK" -lt "$NNODES" &&
+       -n "${MASTER_ADDR:-}" && -n "${MASTER_PORT:-}" ]] || {
+        echo 'Invalid multi-node Fast Sanity allocation' >&2
+        exit 2
+    }
+    export PCCL_MNNVL_ENABLE=1
+    printf 'Fast Sanity worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$NODE_RANK" "$NNODES" "$PCCL_MNNVL_ENABLE"
 fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
@@ -491,7 +544,10 @@ PY
     fi
     exit "${code}"
 }
-trap cleanup_and_pack EXIT
+# The multi-node runner gathers worker diagnostics on rank zero.
+if [[ "$mode" != recipe-sanity || "${PPU_CI_RECIPE_NODES:-1}" == 1 || "$NODE_RANK" == 0 ]]; then
+    trap cleanup_and_pack EXIT
+fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

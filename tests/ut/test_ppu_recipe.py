@@ -4563,7 +4563,104 @@ def test_topology_placeholder_validation_and_substitution(tmp_path: Path) -> Non
         _validate_doc(unknown_ph_json, "unknown_ph_json")
 
 
-def test_single_node_selector_skips_multinode_pd_and_810e_policies(
+@pytest.mark.parametrize(
+    ("preset", "nodes", "default"), [("prefill", 2, True), ("decode_ep", 4, False)]
+)
+def test_multinode_fast_sanity_matrix_and_launch(tmp_path, preset, nodes, default):
+    recipe = "recipes/models/moonshotai/Kimi-K3.1-Pro.yaml"
+    (tmp_path / recipe).parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / recipe, tmp_path / recipe)
+    slug = "kimi-test-" + preset.replace("_", "-")
+    policy = tmp_path / f"tests/ppu/policy/models/{slug}.yaml"
+    policy.parent.mkdir(parents=True)
+    _write_yaml(
+        policy,
+        {
+            "schema_version": "ppu-test-policy/v1",
+            "model_id": "moonshotai/Kimi-K3.1-Pro",
+            "recipe": recipe,
+            "hardware": "zhenwu_m890",
+            "tiers": {
+                "fast_sanity": {
+                    "pr_default": default,
+                    "dummy_weights": True,
+                    "cache": "enabled",
+                    "preset": preset,
+                    "probe": {"prompt": "Hello", "max_tokens": 8},
+                }
+            },
+        },
+    )
+    (row,) = ppu_e2e_select.build_recipe_matrix(slug, repo_root=tmp_path)["include"]
+    assert (row["nodes"], row["devices_per_node"], row["ppu_count"]) == (
+        nodes,
+        8,
+        nodes * 8,
+    )
+    if preset == "decode_ep":
+        assert row["draft_model_id"] == "Inferact/Kimi-K3.1-Pro-DSpark"
+    else:
+        assert "draft_model_id" not in row
+    defaults = ppu_e2e_select.build_recipe_matrix(
+        "", repo_root=tmp_path, pr_default=True
+    )
+    assert (row in defaults["include"]) == default
+    with pytest.raises(ValueError, match="at most 4 devices per node"):
+        ppu_e2e_select.build_recipe_matrix(slug, repo_root=tmp_path, max_devices=4)
+
+    resolved = ppu_recipe.resolve_recipe(
+        tmp_path / recipe, policy_path=policy, base_dir=tmp_path, tier="fast_sanity"
+    )
+    assert ppu_recipe.check_single_node_sanity_compatibility(resolved)
+    for rank in range(nodes):
+        argv, env = ppu_recipe.render_fast_sanity_node(
+            resolved, node_rank=rank, master_addr="primary", master_port=29876
+        )
+        assert argv[argv.index("--master-addr") + 1] == "primary"
+        assert argv[argv.index("--master-port") + 1] == "29876"
+        assert argv[argv.index("--node-rank") + 1] == str(rank)
+        assert ("--headless" in argv) == bool(rank)
+        assert env == resolved["server_env"]
+        if preset == "decode_ep":
+            assert "VLLM_PP_TRANSPORT" not in env
+            spec = json.loads(argv[argv.index("--speculative-config") + 1])
+            assert spec["model"] == row["draft_model_id"]
+            assert spec["num_speculative_tokens"] == 5
+            assert "--use-replayssm" in argv
+        else:
+            assert env["VLLM_PP_TRANSPORT"] == "nccl"
+            assert "--speculative-config" not in argv
+    assert "{node_rank}" in resolved["flags"]
+
+
+def test_kimi_prefill_810e_keeps_default_pp_transport():
+    resolved = ppu_recipe.resolve_recipe(
+        ROOT / "recipes/models/moonshotai/Kimi-K3.1-Pro.yaml",
+        hardware="zhenwu_810e",
+        variant="w4a16",
+        preset="prefill",
+    )
+    assert "VLLM_PP_TRANSPORT" not in resolved["server_env"]
+
+
+def test_multinode_fast_sanity_limits_and_frontend():
+    resolved = ppu_recipe.resolve_recipe(GLM_RECIPE, preset="decode_ep")
+    check = ppu_recipe.check_fast_sanity_compatibility
+    assert check(resolved) is None
+    assert "zhenwu_m890" in check(dict(resolved, hardware="zhenwu_810e"))
+    for shape in ({"nodes": 5}, {"devices_per_node": 16}):
+        topo = {**resolved["topology"], **shape}
+        assert "devices per node" in check(
+            dict(resolved, topology=topo), max_devices=32
+        )
+    assert "declared topology" in check(dict(resolved, ppu_count=8))
+    assert "authentication" in check(resolved, base_env={"VLLM_API_KEY": "test"})
+    assert "internal load balancing" in check(
+        dict(resolved, flags=[*resolved["flags"], "--data-parallel-hybrid-lb"])
+    )
+
+
+def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Both tiers cover GLM-5.3 prefill and decode. Only prefill is PR-default.
@@ -4632,24 +4729,18 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     }
     assert "glm-5.3" in default_selected_keys
     assert "glm-5.3-decode" not in default_selected_keys
-    assert not (
-        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"}
-        & default_selected_keys
-    )
+    assert "glm-5.3-decode-ep" in default_selected_keys
+    assert not ({"glm-5.3-pd-prefill", "glm-5.3-810e"} & default_selected_keys)
     all_selected_keys = {
         item["key"]
         for item in ppu_e2e_select.build_recipe_matrix(
             "", "fast_sanity", include_all=True
         )["include"]
     }
-    assert {"glm-5.3", "glm-5.3-decode"} <= all_selected_keys
-    assert not (
-        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"} & all_selected_keys
-    )
+    assert {"glm-5.3", "glm-5.3-decode", "glm-5.3-decode-ep"} <= all_selected_keys
+    assert not ({"glm-5.3-pd-prefill", "glm-5.3-810e"} & all_selected_keys)
 
-    # Explicitly requesting non-single-node or wrong-hardware policy fails fast
-    with pytest.raises(ValueError, match="not runnable on single-node CI"):
-        ppu_e2e_select.build_recipe_matrix("glm-5.3-decode-ep", "fast_sanity")
+    # Explicitly requesting PD or wrong hardware fails fast.
     with pytest.raises(ValueError, match="not runnable on single-node CI"):
         ppu_e2e_select.build_recipe_matrix("glm-5.3-pd-prefill", "fast_sanity")
     with pytest.raises(ValueError, match="not runnable on single-node 'zhenwu_m890'"):
@@ -6631,10 +6722,17 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
     orig_fast_pol = yaml.safe_load(fast_pol_path.read_text())
 
     # 1. Preset overrides on run_fast_sanity & run_model_sanity:
-    #    decode_ep, pd_prefill, pd_decode are skipped by default scan, explained on explicit
-    #    selection, and rejected with 0 Popen calls in both runners; decode (8 cards) &
-    #    prefill (4 cards) remain runnable.
-    for bad_preset in ("decode_ep", "pd_prefill", "pd_decode"):
+    #    PD is excluded from both tiers. Multi-node decode_ep still requires a
+    #    distributed Fast Sanity allocation and is never admitted for Model Sanity.
+    monkeypatch.delenv("NODE_RANK", raising=False)
+    for tier, policy, reason in (
+        ("fast_sanity", fast_pol_path, "multi-node assignment"),
+        ("model_sanity", model_pol_path, "not runnable on single-node CI"),
+    ):
+        with pytest.raises(ppu_recipe.ValidationError, match=reason):
+            _run_sanity(tier, rec_path, policy, tmp_path / tier, preset="decode_ep")
+        stopped_popen.assert_not_called()
+    for bad_preset in ("pd_prefill", "pd_decode"):
         pol_bad = copy.deepcopy(orig_fast_pol)
         pol_bad["tiers"]["fast_sanity"]["preset"] = bad_preset
         fast_pol_path.write_text(

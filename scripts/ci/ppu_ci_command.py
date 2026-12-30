@@ -29,7 +29,12 @@ SKIP_PPU_PREFIXES = plan.SKIP_PPU_PREFIXES
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_pyyaml.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
 ).union(
-    REUSE_LAUNCHERS, {"scripts/ci/build_ppu_wheels.sh", "scripts/ci/ppu_k8s_dgcache.py"}
+    REUSE_LAUNCHERS,
+    {
+        "scripts/ci/build_ppu_wheels.sh",
+        "scripts/ci/ppu_k8s_dgcache.py",
+        "scripts/ci/ppu_fast_sanity_cluster.py",
+    },
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
