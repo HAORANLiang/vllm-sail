@@ -4,7 +4,7 @@
       "median_us": 52325.12109375
     },
     "verify_bs128_ctx32k": {
-      "median_us": 54022.0703125
+      "median_us": 51530.703125
     },
     "verify_bs32_ctx128k": {
       "median_us": 27864.0546875
