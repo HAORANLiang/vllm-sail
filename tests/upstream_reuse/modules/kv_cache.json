@@ -42,7 +42,7 @@
     },
     "tests/kernels/attention/test_cache.py": {
       "seconds": 157,
-      "min_passed": 1365,
+      "min_passed": 1403,
       "allowed_skips": {
         "ROCm backend": 1,
         "NVFP4 requires compute capability >= 10.0 (Blackwell).": 361,
@@ -53,7 +53,7 @@
         "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 8,
         "nvfp4_ds_mla requires SM100": 2,
         "CPU only": 4,
-        "tests/kernels/attention/test_cache.py:813: Skipped": 144
+        "tests/kernels/attention/test_cache.py:880: Skipped": 144
       }
     },
     "tests/kernels/test_cache_kernels.py": {
