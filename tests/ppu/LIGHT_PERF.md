@@ -176,6 +176,28 @@ environment setup, engine initialization and timed forward passes in the
 resource comparison. Compute device-hours from the allocation duration
 and the job's device count.
 
+### Qwen4-35B-A3B on Zhenwu M890
+
+Select `light_perf:qwen4-35b-a3b`. The [Qwen4 recipe](../../recipes/models/Qwen/Qwen4-35B-A3B.yaml)
+uses the default FP8 checkpoint and TP1 for all six text-only presets.
+Keep the model's KV dtype and block size defaults. The benchmark overrides
+the serving length limit because even one decode after a 32K prefix needs
+32,769 positions. Only verification enables the recipe's three-token MTP.
+For Qwen4, the runner hashes the native `tiktoken.model` vocabulary and
+`tokenization_qwen4.py` implementation at the checkpoint root. Both files
+are required even when `tokenizer-compat/tokenizer.json` is present.
+
+| Launch | Workload | Step tokens | Max sequences |
+| --- | --- | ---: | ---: |
+| Prefill | One fresh prompt of 2K, 4K, 16K, 32K, 64K or 100K | 102400 | 1 |
+| Decode, mixed, cached and chunked | BS 1, 8 or 32 for decode. Mixed adds a 2K prompt. Cached and chunked add 256 and 1,024 tokens respectively at BS1. | 4096 | 33 |
+| Verify | BS 1, 8 or 32 at 32K and BS 1 or 8 at 128K, with four target tokens per request | 256 | 32 |
+
+One TP1 job runs 27 cases across three launches (6, 16 and 5 cases).
+At 128K, MTP3 verification at BS32 required 3,841 KV blocks and the engine
+had 3,416 available. Decode and mixed both fit at BS32 with the same history.
+Check the single worker's `graph_events` timings before promoting baselines.
+
 ## Measure capacity and promote baselines
 
 Manually dispatch **PPU accuracy nightly** on the same-repository development
@@ -236,9 +258,10 @@ and measure again with the final engine limits.
 | DeepSeek-V4.1-Flash | 2 | TP8, DEP8 | 3 + 2 |
 | GLM-5.3-Flash | 2 | TP2, DEP8 | 3 + 2 |
 | MiniMax-M3.1-Flash | 2 | TEP8, DEP8 | 3 + 2 |
+| Qwen4-35B-A3B | 1 | TP1 | 3 |
 
-With these three policies enabled, `recipe:all` selects six jobs with
-15 engine launches. Running all six jobs at once requires 42 M890 devices.
+With these four policies enabled, `recipe:all` selects seven jobs with
+18 engine launches. Running all seven jobs at once requires 43 M890 devices.
 Count the current cases in the grouped jobs using Nightly's selector.
 
 ```bash

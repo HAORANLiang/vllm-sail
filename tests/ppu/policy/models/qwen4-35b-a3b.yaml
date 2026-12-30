@@ -1,0 +1,14 @@
+schema_version: ppu-test-policy/v1
+model_id: Qwen/Qwen4-35B-A3B
+recipe: recipes/models/Qwen/Qwen4-35B-A3B.yaml
+hardware: zhenwu_m890
+tiers:
+  light_perf:
+    group_by_topology: true
+    presets:
+      - TP_prefill_only
+      - TP_decode_only
+      - TP_mixed
+      - TP_cached
+      - TP_chunked
+      - TP_verify

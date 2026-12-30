@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the M890 Flash models' synthetic forward workloads."""
+"""CPU checks for M890 synthetic forward workloads."""
 
 import json
 from pathlib import Path
@@ -105,7 +105,9 @@ def check_flash_matrix(
                 k: v.split("=", 1)[1]
                 for k, v in recipe.light_perf_cases(resolved).items()
             }
-            expected = _shapes(scenario, dp, drafts, cached, dep_budget, tp_prefill)
+            expected = standard_shapes(
+                scenario, dp, drafts, cached, dep_budget, tp_prefill
+            )
             expected.update(boundaries(dp).get(scenario, {}))
             # Keep every case except explicitly qualified 128K capacity exclusions.
             for preset, case in excluded_128k:
@@ -140,7 +142,7 @@ def check_flash_matrix(
     assert capture == selector.build_recipe_matrix(slug, "light_perf")["include"]
 
 
-def _shapes(scenario, dp, drafts, cached, dep_budget, tp_prefill):
+def standard_shapes(scenario, dp, drafts, cached, dep_budget, tp_prefill):
     if scenario == "prefill_only":
         if dp == 1:
             return {f"prefill_bs1_q{q}": str(q) for q in tp_prefill}

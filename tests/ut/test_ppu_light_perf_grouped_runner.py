@@ -2,6 +2,7 @@
 """Verify coalescing, rank evidence and independent preset verdicts on CPU."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -224,6 +225,12 @@ def test_merge_only_identical_arguments_and_split_evidence(bench, devices):
     ]
     measurements = read(bench, "measurement.json")["presets"]
     assert set(measurements["TP_decode_only"]["metrics"]) == {"small"}
+    assert set(measurements["TP_decode_only"]["config"]["checkpoint_files_sha256"]) == {
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    }
     assert (
         "small=1@64"
         not in measurements["TP_prefill_only"]["config"]["benchmark_args"][
@@ -233,6 +240,56 @@ def test_merge_only_identical_arguments_and_split_evidence(bench, devices):
     summary = read(bench, "summary.json")
     assert summary["status"] == "captured"
     assert all(r["status"] == "captured" for r in summary["presets"].values())
+
+
+@pytest.mark.parametrize("missing", [None, "tiktoken.model", "tokenization_qwen4.py"])
+def test_qwen4_native_tokenizer_hashes(bench, tmp_path, missing):
+    bench.devices = 1
+    bench.overrides = {
+        name: {
+            "model_id": "Qwen/Qwen4-35B-A3B",
+            "hf_model_id": "Qwen/Qwen4-35B-A3B-FP8",
+        }
+        for name in bench.presets
+    }
+    checkpoint = tmp_path / "checkpoint"
+    compat = checkpoint / "tokenizer-compat"
+    compat.mkdir()
+    (checkpoint / "tokenizer.json").rename(compat / "tokenizer.json")
+    bench.runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "num_hidden_layers": 40,
+                "indexer_compress_ratio": 4,
+                "indexer_budget": 2048,
+            },
+            "quantization_config": {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            },
+        },
+    )
+    (checkpoint / "tiktoken.model").write_bytes(b"vocabulary")
+    (checkpoint / "tokenization_qwen4.py").write_bytes(b"raise AssertionError")
+    if missing:
+        (checkpoint / missing).unlink()
+        with pytest.raises(FileNotFoundError) as error:
+            bench.runner.run_grouped(bench.args)
+        assert Path(error.value.filename) == checkpoint / missing
+        assert not bench.launches
+        return
+
+    assert bench.runner.run_grouped(bench.args) == 0
+    expected = {
+        file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in checkpoint.iterdir()
+        if file.is_file()
+    }
+    measurements = read(bench, "measurement.json")["presets"]
+    for name in bench.presets:
+        assert measurements[name]["config"]["checkpoint_files_sha256"] == expected
 
 
 @pytest.mark.parametrize("capture", [True, False])

@@ -26,6 +26,7 @@ BENCHMARK_TIMEOUT_S = 45 * 60
 VLLM_CLI_MODULE = "vllm.entrypoints.cli.main"
 REGRESSION_LIMIT = Decimal("1.05")
 MAX_CV = 0.35
+QWEN4_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 CASE_NAME = re.compile(r"[a-z0-9_]{1,64}")
 RANK_OOM = re.compile(rb"^\[rank([0-9]+)\]: torch(?:\.cuda)?\.OutOfMemoryError:")
 PERF_BOARDS = {
@@ -356,6 +357,23 @@ def _channelwise_fp8(group):
 
 def verify_checkpoint_precision(resolved, checkpoint):
     """Check the mounted export and return its bounded prefix replay window."""
+    if resolved["model_id"] == QWEN4_MODEL_ID:
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        if (
+            resolved["precision"] != "fp8"
+            or config.get("model_type") != "qwen4_moe"
+            or quant.get("quant_method") != "fp8"
+            or quant.get("weight_block_size") != [128, 128]
+            or text.get("num_hidden_layers") != 40
+            or text.get("indexer_compress_ratio") != 4
+            or text.get("indexer_budget") != 2048
+        ):
+            raise ValueError("Expected a Qwen4-35B-A3B block FP8 checkpoint with QSA")
+        return 0
     if resolved["model_id"] == "zai-org/GLM-5.3-Flash":
         config = json.loads((checkpoint / "config.json").read_text())
         text = config.get("text_config") or {}
@@ -542,10 +560,15 @@ def _prepare_benchmark(args):
     if getattr(args, "presets", None) and not checkpoint.is_absolute():
         raise ValueError("Grouped light perf requires an absolute checkpoint path")
     replay_window = verify_checkpoint_precision(resolved, checkpoint)
-    # The mounted export and the CI cache can use different directory layouts.
+    # Qwen4's tokenizer-compat/tokenizer.json is separate from its native tokenizer.
+    tokenizer_files = (
+        ("tiktoken.model", "tokenization_qwen4.py")
+        if resolved["model_id"] == QWEN4_MODEL_ID
+        else ("tokenizer.json",)
+    )
     checkpoint_files = (
         "config.json",
-        "tokenizer.json",
+        *tokenizer_files,
         "tokenizer_config.json",
         "model.safetensors.index.json",
     )
