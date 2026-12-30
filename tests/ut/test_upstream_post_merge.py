@@ -1264,7 +1264,7 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         step = steps[key]
         assert (
             step["uses"]
-            == "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
+            == "t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51"
         )
         assert (
             step["with"]["command"].strip()
@@ -1272,7 +1272,11 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         )
         assert step["with"]["node_selector"] == "board-type=ZW-M890P"
         assert step["with"]["nproc_per_node"] == 1
-        assert step["with"]["default_nas_mounts"] == "none"
+        assert "default_nas_mounts" not in step["with"]
+        assert step["with"]["host_volumes"] == (
+            "/nas_aisw/datasets:/nas_aisw/datasets:ro,"
+            "/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw"
+        )
         assert step["with"]["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert step["with"]["log_dir"] == f"${{{{ steps.runtime.outputs.{log} }}}}"
         assert (

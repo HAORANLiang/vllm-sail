@@ -425,14 +425,14 @@ def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
     assert steps.index(verify) < steps.index(image) < steps.index(probe)
     assert steps.index(probe) < steps.index(mounts) < steps.index(source)
     assert probe["if"] == "inputs.selected_matrix != ''"
-    assert probe["with"]["default_nas_mounts"] == "none"
+    assert "default_nas_mounts" not in probe["with"]
     assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
     assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
     assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
     assert recipe["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
     for step_id in ("collect", "retain"):
         assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
-    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert "default_nas_mounts" not in recipe["with"]
     assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
     assert probe["with"]["image"] == recipe["with"]["image"]
 

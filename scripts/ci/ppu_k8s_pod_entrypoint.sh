@@ -22,8 +22,8 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
         model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
     fi
 
-    # Only the trusted probe has the full read-only dataset mount. It emits
-    # the extra checkpoint path, if needed, into the private worker log.
+    # cluster-run mounts NAS roots read-only. The trusted probe resolves
+    # any extra checkpoint mount before candidate code is staged.
     if [[ "$mode" == recipe-mount-probe ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
             echo 'Invalid mount probe input' >&2

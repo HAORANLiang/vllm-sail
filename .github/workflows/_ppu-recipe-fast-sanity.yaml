@@ -243,12 +243,12 @@ jobs:
         run: |
           python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
 
-      # cluster-run stages the entire workspace. Even the preview merge SHA
-      # must stay out of the pod that can see the full dataset tree.
+      # cluster-run stages the entire workspace. Resolve the checkpoint
+      # with trusted scripts before checking out candidate code.
       - name: Resolve PR Fast Sanity checkpoint
         id: mount-probe
         if: inputs.pr_mode
-        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
@@ -265,7 +265,6 @@ jobs:
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
           job_suffix: recipe-mount-probe
-          default_nas_mounts: none
           host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
@@ -323,7 +322,7 @@ jobs:
 
       - name: Run recipe fast sanity on K8s PPU cluster
         id: recipe
-        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
@@ -351,7 +350,6 @@ jobs:
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
-          default_nas_mounts: none
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi

@@ -427,7 +427,7 @@ jobs:
 
       - name: Run strict M890 reuse on K8s PPU cluster
         id: cluster
-        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
@@ -456,7 +456,6 @@ jobs:
           execution_timeout_minutes: ${{ inputs.pr_mode && '45' || '' }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
-          default_nas_mounts: none
           host_volumes: /nas_aisw/datasets/hf_cache:/nas_aisw/datasets/hf_cache:ro,/nas_aisw/datasets/checkpoints/LLM:/nas_aisw/datasets/checkpoints/LLM:ro
           container_options: |
             shm_size: 8Gi
