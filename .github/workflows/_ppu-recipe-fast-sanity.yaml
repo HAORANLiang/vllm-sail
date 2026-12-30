@@ -137,9 +137,11 @@ jobs:
       (inputs.pr_mode && needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
       (inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}') != '{"include":[]}' }}
     runs-on: sail-cluster
-    # Multi-node jobs allow 180 min for scheduling, 45 for execution,
-    # 15 for the mount probe and 15 for setup and cleanup.
-    timeout-minutes: ${{ (matrix.model.nodes || 1) > 1 && 255 || 120 }}
+    # 810E: 480 min in the queue, 45 to run, 15 for setup and cleanup.
+    # The PR mount probe queues separately (480 + 15 min).
+    timeout-minutes: >-
+      ${{ inputs.hardware == 'zhenwu_810e' && (inputs.pr_mode && 1035 || 540) ||
+      ((matrix.model.nodes || 1) > 1 && 255 || 120) }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
@@ -264,7 +266,8 @@ jobs:
           nproc_per_node: 1
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: 15
+          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && 480 || 15 }}
+          execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && '15' || '' }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
           job_suffix: recipe-mount-probe
@@ -355,7 +358,7 @@ jobs:
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           rack_policy: ${{ steps.mounts.outputs.m890_multinode == 'true' && 'same' || '' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: ${{ (matrix.model.nodes || 1) > 1 && 180 || 60 }}
+          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && 480 || ((matrix.model.nodes || 1) > 1 && 180 || 60) }}
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}

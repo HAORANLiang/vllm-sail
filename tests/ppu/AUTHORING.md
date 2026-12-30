@@ -224,9 +224,13 @@ CI runners. Promotion follows three tiers:
    catalog preset alone does not schedule a job. Set `pr_default: false` for
    on-demand cases and account for changed-file selection and full runs.
 
-   Fast Sanity allows up to 180 minutes for all workers in a multi-node job
-   to be scheduled, compared with 60 minutes for a single node. Both have
-   45 minutes for execution after scheduling.
+   Fast Sanity allows 480 minutes for scheduling on 810E. On M890 it allows
+   60 minutes for a single node and 180 minutes for multiple nodes. Workers
+   have 45 minutes for execution after scheduling.
+
+   PR Fast Sanity and PR Nightly run a separate checkpoint mount probe.
+   On 810E the probe can queue for 480 minutes and run for 15 minutes.
+   The worker gets its own 480-minute queue after the probe finishes.
 
    M890 multi-node Fast Sanity jobs use `rack_policy: same` to place all
    workers on one ICN rack. The workers mount the IMEX and InfiniBand device
@@ -258,8 +262,10 @@ CI runners. Promotion follows three tiers:
    selection order for ties. The default `queue_timeout_minutes` is 210,
    `execution_timeout_minutes` is 120, and `recipe_timeout_minutes` is 110.
    Use positive whole minutes. Keep the Recipe timeout below the execution
-   timeout and the combined queue and execution budget at or below 330 minutes
-   to leave time for cleanup and artifact upload. See the
+   timeout and the combined policy budget at or below 330 minutes.
+   On 810E the workflow temporarily overrides the queue limit to 480 minutes
+   after policy validation, including for older release matrices. It preserves
+   each model's execution and Recipe limits. See the
    [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
 
 ## 6. Reference Exemplar & Local Verification

@@ -3122,16 +3122,26 @@ def test_pr_nightly_routes_probe_and_evaluation_to_the_policy_board(hardware, bo
         assert step["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
 
 
-def test_pr_nightly_allows_time_for_the_mount_probe():
+@pytest.mark.parametrize("hardware", ["zhenwu_m890", "zhenwu_810e"])
+def test_pr_nightly_allows_time_for_the_mount_probe(hardware):
     job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
-    probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
+    probe = find_step(job["steps"], id="mount-probe")["with"]
+    ctx = {"inputs.hardware": hardware}
     scheduled_budget = expression(
-        job["timeout-minutes"], {"inputs.selected_matrix": ""}
+        job["timeout-minutes"], {**ctx, "inputs.selected_matrix": ""}
     )
-    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
-    assert scheduled_budget == 350
-    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
-    assert "execution_timeout_minutes" not in probe["with"]
+    pr_budget = expression(
+        job["timeout-minutes"], {**ctx, "inputs.selected_matrix": "matrix"}
+    )
+    queue = expression(probe["timeout_minutes"], ctx)
+    execution = expression(probe["execution_timeout_minutes"], ctx)
+    if hardware == "zhenwu_810e":
+        assert (queue, execution) == (480, "15")
+        assert scheduled_budget >= 480 + 330 + 20
+    else:
+        assert (queue, execution) == (15, "")
+        assert (scheduled_budget, pr_budget) == (350, 370)
+    assert pr_budget >= scheduled_budget + queue + int(execution or 0)
 
 
 @pytest.mark.parametrize("disabled", ["false", "true"])
@@ -3965,6 +3975,7 @@ def test_nightly_release_fanout_validates_before_dispatch():
 
 def test_nightly_model_timeouts_and_legacy_schedules(tmp_path):
     jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    assert jobs["select"]["timeout-minutes"] == 30
     (tmp_path / ".ppu-bootstrap").symlink_to(ROOT, target_is_directory=True)
     output = tmp_path / "schedules"
     run_shell(
@@ -3978,13 +3989,17 @@ def test_nightly_model_timeouts_and_legacy_schedules(tmp_path):
     overrides = json.loads(read_github_file(output)["overrides"])
     leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
     worker = find_step(leaf["steps"], id="recipe")
-    for row, light_perf, expected in (
-        ({}, False, (210, 120, 110)),
-        ({}, True, (210, 120, "")),
-        (overrides["minimax-m3-810e"], False, (120, 210, 195)),
-        (overrides["minimax-m3.1-flash-810e"], False, (120, 210, 195)),
+    for hardware, row, light_perf, expected in (
+        ("zhenwu_m890", {}, False, (210, 120, 110)),
+        ("zhenwu_m890", {}, True, (210, 120, "")),
+        ("zhenwu_m890", {"queue_timeout_minutes": 90}, False, (90, 120, 110)),
+        ("zhenwu_810e", {}, False, (480, 120, 110)),
+        ("zhenwu_810e", {"queue_timeout_minutes": 210}, False, (480, 120, 110)),
+        ("zhenwu_810e", overrides["minimax-m3-810e"], False, (480, 210, 195)),
+        ("zhenwu_810e", overrides["minimax-m3.1-flash-810e"], False, (480, 210, 195)),
     ):
         context = {f"matrix.model.{key}": value for key, value in row.items()}
+        context["inputs.hardware"] = hardware
         context["inputs.light_perf"] = light_perf
         assert (
             expression(worker["with"]["timeout_minutes"], context),
@@ -5595,12 +5610,28 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         assert not bad_out.exists()
 
 
+@pytest.mark.parametrize("pr_mode", [False, True])
+def test_fast_sanity_810e_queue_and_probe_budgets(pr_mode):
+    job = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
+    worker = find_step(job["steps"], id="recipe")["with"]
+    probe = find_step(job["steps"], id="mount-probe")["with"]
+    ctx = {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
+    assert expression(worker["timeout_minutes"], ctx) == 480
+    assert worker["execution_timeout_minutes"] == 45
+    assert expression(probe["timeout_minutes"], ctx) == 480
+    assert expression(probe["execution_timeout_minutes"], ctx) == "15"
+    probe_budget = 480 + 15 if pr_mode else 0
+    assert expression(job["timeout-minutes"], ctx) >= probe_budget + 480 + 45 + 15
+
+
 @pytest.mark.parametrize("nodes", [None, 1, 2, 3, 4])
 def test_fast_sanity_scheduling_budget_by_node_count(nodes):
     job = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
     worker = find_step(job["steps"], id="recipe")["with"]
     probe = find_step(job["steps"], id="mount-probe")["with"]
-    ctx = {} if nodes is None else {"matrix.model.nodes": nodes}
+    ctx = {"inputs.hardware": "zhenwu_m890", "matrix.model.nodes": nodes}
+    assert expression(probe["timeout_minutes"], ctx) == 15
+    assert expression(probe["execution_timeout_minutes"], ctx) == ""
     queue = expression(worker["timeout_minutes"], ctx)
     execution = worker["execution_timeout_minutes"]
     budget = expression(job["timeout-minutes"], ctx)
@@ -5609,7 +5640,7 @@ def test_fast_sanity_scheduling_budget_by_node_count(nodes):
         assert (queue, budget) == (60, 120)
     else:
         assert queue == 180
-        assert budget >= queue + execution + probe["timeout_minutes"] + 15
+        assert budget >= queue + execution + 15 + 15
 
 
 def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallelism(
