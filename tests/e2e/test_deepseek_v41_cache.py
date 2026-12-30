@@ -1019,6 +1019,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
     perm = mega._upstream_mega.o_fused_permutation(8, 512).to("cuda")
     layer = SimpleNamespace(
         compress_ratio=ratio,
+        _decoder_replay=None,
         PREFILL_CHUNK_SIZE=4096,
         max_num_batched_tokens=tokens,
         topk_indices_buffer=topk,
@@ -1043,6 +1044,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
     )
     cls = mega.PPUDeepseekV4MegaAttnAttention
     for name in (
+        "_is_replay_prefill",
         "_fused_output_args",
         "_store_attn_output",
         "_alloc_attn_out",

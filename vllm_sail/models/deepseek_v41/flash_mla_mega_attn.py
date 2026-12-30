@@ -32,6 +32,8 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
   defaulting to MXFP8/528B for both SWA and compressed KV. Explicitly enabling
   ``VLLM_SAIL_PPU_KV_NVFP4`` (or a legacy alias) selects compressed NVFP4/288B.
   Device capability only checks whether the mode can run; it does not choose the KV type;
+* Floating-point prefill uses paged Decode for the active decoder SWA replay
+  batch, starting at the last KV source. Full batches retain gathered prefill.
 * capability gate mirrors the kernel's own hard check: PPU and
   ``(major, minor) in {(8, 0), (8, 9)}`` (PR#54
   csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp ``TORCH_CHECK``); arch
@@ -126,6 +128,7 @@ import importlib.util
 import os
 from dataclasses import replace
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import torch
 import vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn as _upstream_mega
@@ -140,6 +143,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
+    compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
 from vllm.models.deepseek_v41.common.ops.fused_layout import WV_GROUP_SIZE
@@ -161,6 +165,9 @@ from vllm_sail.models.deepseek_v41.kv_mode import (
     direct_int_kv_enabled,
     nvfp4_kv_enabled,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 
 # vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
 # has no handler and drops INFO records, which would hide the fused-gate and
@@ -732,6 +739,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     # is only called by the ROCm platform. fused_gate is therefore the
     # authoritative guard for the weight-selected NVFP4 compressed record below.
     backend_cls = DeepseekV4FlashMLABackend
+    _decoder_replay: DecoderReplayLayers | None = None
 
     def forward_mqa(
         self,
@@ -1388,13 +1396,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             flashmla_metadata, swa_metadata
         )
         assert swa_metadata.decode_swa_indices is not None
-        swa_kv_cache = self.swa_cache_layer.kv_cache
         indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
         if getattr(self, "_direct_int_kv", False):
             return self._forward_decode_direct_int(
                 q,
                 positions_int32,
-                swa_kv_cache,
+                self.swa_cache_layer.kv_cache,
                 indices,
                 swa_metadata.decode_swa_lens,
                 extra_cache,
@@ -1402,6 +1409,33 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 extra_len,
                 out,
             )
+        return self._forward_paged_float(
+            q,
+            positions_int32,
+            indices,
+            swa_metadata.decode_swa_lens,
+            extra_cache,
+            extra_idx,
+            extra_len,
+            out,
+            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+        )
+
+    def _forward_paged_float(
+        self,
+        q: torch.Tensor,
+        positions_int32: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        extra_idx: torch.Tensor | None,
+        extra_len: torch.Tensor | None,
+        out,
+        *,
+        metadata_inputs=None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run FlashMLA Decode on physical slots for either query segment."""
+        swa_kv_cache = self.swa_cache_layer.kv_cache
         float_kv_cache = _mxfp8_kv_view(swa_kv_cache)
         # Raw uint8 extra storage inherits main-cache FP8/FP4 encoding; 288B NVFP4 remains unchanged.
         extra_bytes = 0 if extra_cache is None else extra_cache.shape[-1]
@@ -1426,7 +1460,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
         out_data, out_sf, _lse = _call_fused(
             "decode",
-            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+            metadata_inputs=metadata_inputs,
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
             token_positions=positions_int32,
@@ -1441,7 +1475,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             sm_scale=self.scale,
             d_v=_HEAD_DIM_V,
             attn_sink=self.attn_sink,
-            topk_length=swa_metadata.decode_swa_lens,
+            topk_length=lengths,
             extra_k_cache=extra_cache,
             extra_indices_in_kvcache=extra_idx,
             extra_topk_length=extra_len,
@@ -1451,6 +1485,18 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # A segment of a mixed/padded step or an eager graph break must fill
         # the shared step buffer, including any required INT8 conversion.
         self._store_attn_output(out, out_data, out_sf)
+
+    def _is_replay_prefill(self, swa_metadata) -> bool:
+        # Replay may be enabled but unused for this step. The replay sub-batch
+        # has its own SWA metadata, also shared by its graph capture context.
+        replay = self._decoder_replay
+        if replay is None or replay.replay_batch is None:
+            return False
+        metadata = replay.replay_batch.forward_context.attn_metadata
+        return (
+            isinstance(metadata, dict)
+            and metadata.get(self.swa_cache_layer.prefix) is swa_metadata
+        )
 
     def _decode_metadata_source_key(self, flashmla_metadata, swa_metadata):
         """Identify the inputs that produce this layer's compressed lengths."""
@@ -1478,13 +1524,48 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV into caller-owned token slices.
+        """Use paged Decode for bounded replay, gathered BF16 elsewhere.
 
-        Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        workspace and index combining). Consumers of the same KV source can
-        share compressed columns outside piecewise graphs. SWA columns are
-        layer-local and are always refreshed.
+        The gathered path can reuse compressed KV across consumers outside
+        piecewise graphs. Refresh SWA per layer and use caller-owned slices
+        where the FlashMLA prefill ABI supports them.
         """
+        if self._is_replay_prefill(swa_metadata):
+            n = swa_metadata.num_prefill_tokens
+            if not n:
+                return
+            assert swa_metadata.prefill_swa_indices is not None
+            assert swa_metadata.prefill_swa_lens is not None
+            extra_cache = extra_idx = extra_len = None
+            if self.compress_ratio:
+                assert flashmla_metadata is not None
+                assert self.topk_indices_buffer is not None
+                assert swa_metadata.token_to_req_indices is not None
+                assert swa_metadata.is_valid_token is not None
+                # Q and SWA indices are prefill-local, but the indexer and
+                # request IDs include the decode prefix and DP padding.
+                rows = slice(token_base, token_base + n)
+                extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[rows],
+                    swa_metadata.token_to_req_indices[rows],
+                    flashmla_metadata.block_table,
+                    flashmla_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[rows],
+                )
+                extra_cache = self._compressed_kv_cache().unsqueeze(-2)
+            logger.info_once("[vllm_sail] SWA bounded replay prefill: paged Decode")
+            return self._forward_paged_float(
+                q[:n],
+                positions_int32[:n].to(torch.int32),
+                swa_metadata.prefill_swa_indices.view(n, -1),
+                swa_metadata.prefill_swa_lens,
+                extra_cache,
+                extra_idx,
+                extra_len,
+                _token_slice(out, token_base, token_base + n),
+            )
+
+        # Gathered prefill follows the upstream chunk plan and workspace.
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
