@@ -12,8 +12,7 @@ selects an ordered list of flat presets in `tiers.light_perf.presets`.
 Scheduled runs discover eligible M890 policies when Recipe CI is enabled.
 Each preset has its own baseline and verdict. V4.1 enables
 `tiers.light_perf.group_by_topology: true` so its 12 presets run in two
-jobs, one per topology. The M890 Light Perf matrix permits up to eight
-concurrent jobs across models. Each job requests its own device count
+jobs, one per topology. Each job requests its own device count
 and downloads, verifies and installs the wheels once.
 
 ## Design the cases
@@ -58,10 +57,12 @@ suffixes to compare cached and chunked requests at matching query lengths.
 
    | Prefix | Required parallelism | Batch size in the case name |
    | --- | --- | --- |
-   | `TP_` | One tensor parallel group of at least two devices, EP disabled | Request count |
+   | `TP_` | One tensor parallel group, including TP1, with EP disabled and DP=1 | Request count |
    | `TEP_` | One tensor parallel group of at least two devices with `--enable-expert-parallel`, DP=1 | Request count |
    | `DEP_` | One device per DP rank with EP and `deepep_low_latency` | Request count × DP size |
 
+   For TP1, declare `devices_per_node: 1` and use the same `TP_*` presets.
+   The runner starts one worker with `--nproc-per-node=1`.
    For example, `TEP_decode_only` with TP8+EP8 and
    `decode_bs8_ctx32k=8*1@32769` processes eight requests across the node.
    For DEP, remove any inherited TP setting and any TP-only MoE backend.
@@ -201,8 +202,9 @@ and measure again with the final engine limits.
    `commands.json` under `groups` for the actual launches. Compare
    `measurement.json` with the raw `forward.json` under the same
    `presets.<preset>` key. Each case needs the requested shape, one finite
-   rank result per allocated device, `target_only`, 100 rank-max timing
-   samples and CV ≤ 35%.
+   rank result per allocated device, `target_only`, 100 timing samples
+   and CV ≤ 35%. TP1 uses `graph_events`. Multi-device runs use
+   `graph_events_rank_max`, the maximum across ranks for each replay.
    Compute CV across all 100 timings as the population standard deviation
    divided by the mean. The log reports the spread of five group medians
    separately.

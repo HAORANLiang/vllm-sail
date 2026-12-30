@@ -4079,7 +4079,9 @@ def _resolve_recipe_from_doc(
         elif (
             ep != (parallelism == "TEP")
             or dp_val != 1
-            or ppu_count < 2
+            or (parallelism == "TEP" and ppu_count < 2)
+            # Do not silently turn a multi-device recipe into a TP1 benchmark.
+            or (ppu_count == 1 and eff_topology["devices_per_node"] != 1)
             or int(_flag_value(ordered, "--tensor-parallel-size") or "1") != ppu_count
         ):
             if parallelism == "TEP":

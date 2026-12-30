@@ -95,6 +95,21 @@ def test_all_parallel_scenarios_and_case_order(recipe, doc):
             ]
 
 
+def test_single_device_tp_scenarios(recipe, doc):
+    doc["ppu"]["topology"]["devices_per_node"] = 1
+    flags = doc["model"]["base_args"]
+    flags[flags.index("--tensor-parallel-size") + 1] = "1"
+    for scenario in SHAPES:
+        resolved = recipe._resolve_recipe_from_doc(
+            doc, recipe_label="example", tier="light_perf", preset=f"TP_{scenario}"
+        )
+        assert resolved["ppu_count"] == resolved["dp_size"] == 1
+    with pytest.raises(recipe.ValidationError, match="TEP requires TP"):
+        recipe._resolve_recipe_from_doc(
+            doc, recipe_label="example", tier="light_perf", preset="TEP_cached"
+        )
+
+
 @pytest.mark.parametrize(
     "name,shape,error",
     [

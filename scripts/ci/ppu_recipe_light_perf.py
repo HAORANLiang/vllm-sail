@@ -234,6 +234,7 @@ def _validate_measurements(
 
     if not isinstance(data, list) or len(data) != len(expected):
         raise ValueError("Expected one benchmark result per case")
+    expected_timer = "graph_events" if rank_count == 1 else "graph_events_rank_max"
     metrics = {}
     for row in data:
         name = row["case"]
@@ -257,7 +258,7 @@ def _validate_measurements(
             if (
                 rank["finite"] is not True
                 or rank["routing"] != routing
-                or latency["timer"] != "graph_events_rank_max"
+                or latency["timer"] != expected_timer
                 or latency["median"] != median
                 or latency["count"] != sample_count
                 or len(latency["samples_us"]) != sample_count

@@ -34,14 +34,14 @@ class CachedRequest:
     prefix_len = 32768
 
 
-def _result(name="short"):
+def _result(name="short", devices=8):
     rank = {
         "timing_scope": "target_only",
         "num_tokens": 640,
         "finite": True,
         "routing": "zipf",
         "latency_us": {
-            "timer": "graph_events_rank_max",
+            "timer": "graph_events" if devices == 1 else "graph_events_rank_max",
             "median": MEDIAN,
             "count": 100,
             "samples_us": [MEDIAN] * 100,
@@ -51,12 +51,13 @@ def _result(name="short"):
         "case": name,
         "requests": [asdict(CachedRequest())],
         "median_us": MEDIAN,
-        "ranks": [deepcopy(rank) for _ in range(8)],
+        "ranks": [deepcopy(rank) for _ in range(devices)],
     }
 
 
 @pytest.mark.parametrize("mode", ["ci", "local", "unstable"])
-def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
+@pytest.mark.parametrize("preset, devices", [("TP_cached", 1), ("DEP_cached", 8)])
+def test_scenario_capture(tmp_path, runner, monkeypatch, mode, preset, devices):
     import ppu_recipe
 
     ci_capture = mode != "local"
@@ -83,7 +84,7 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
     args = SimpleNamespace(
         recipe=tmp_path / "recipe.yaml",
         policy=tmp_path / "policy.yaml",
-        preset="DEP_cached",
+        preset=preset,
         results_dir=output,
         image_stack=tmp_path / "image-stack.json",
         capture_baseline=True,
@@ -91,9 +92,7 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
         local_checkpoint=None,
         assets_map=None,
     )
-    runner.write_json(
-        args.policy, {"tiers": {"light_perf": {"presets": ["DEP_cached"]}}}
-    )
+    runner.write_json(args.policy, {"tiers": {"light_perf": {"presets": [preset]}}})
     runner.write_json(
         args.image_stack, {"sdk_sha256": "e" * 64, "torch_sha256": "f" * 64}
     )
@@ -105,7 +104,7 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
         return {
             "preset": preset,
             "config_digest": "a" * 64,
-            "ppu_count": 8,
+            "ppu_count": devices,
             "hardware": "zhenwu_m890",
             "precision": "mxfp4",
             "variant": "default",
@@ -137,7 +136,7 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
     for module, stub in {
         "torch": SimpleNamespace(
             cuda=SimpleNamespace(
-                device_count=lambda: 8, get_device_name=lambda _: "ZW-M890P"
+                device_count=lambda: devices, get_device_name=lambda _: "ZW-M890P"
             )
         ),
         "vllm.platforms": SimpleNamespace(
@@ -157,10 +156,11 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
     names = ["short"] if ci_capture else ["short", "other"]
 
     def launch(argv, env, log, *, cwd):
+        assert f"--nproc-per-node={devices}" in argv
         assert str(checkpoint) in argv and cwd == output
         assert Path(log.name).name == "forward.log"
         assert argv.count("--case") == len(names)
-        rows = [_result(name) for name in names]
+        rows = [_result(name, devices) for name in names]
         if mode == "unstable":
             for rank in rows[0]["ranks"]:
                 rank["latency_us"]["samples_us"][0] = MEDIAN * 6
@@ -174,7 +174,8 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
     assert (config["recipe_config_digest"] != "a" * 64) == ci_capture
     assert model in config["benchmark_args"][args.preset]
     summary = json.loads((output / "summary.json").read_text())
-    baseline = output / "policy-dep-cached-light-perf.json"
+    suffix = preset.lower().replace("_", "-")
+    baseline = output / f"policy-{suffix}-light-perf.json"
     if ci_capture:
         assert not baseline.exists()
         if mode == "unstable":
@@ -189,6 +190,8 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
             return
         assert summary["status"] == "captured"
         assert summary["cases"] == [{"case": "short", "median_us": MEDIAN}]
+        report, _, _ = _publish_capture(tmp_path)
+        assert report == summary
         args.capture_baseline = False
         with pytest.raises(ValueError, match="requires --capture-baseline"):
             runner.run(args)

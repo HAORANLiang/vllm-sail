@@ -411,7 +411,7 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
     ]
 
 
-def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
+def test_policy_rejects_tp1_on_declared_eight_device_recipe(tmp_path, modules):
     recipe, _ = modules
     policy = recipe._load_yaml(POLICY)
     doc = recipe._load_yaml(ROOT / policy["recipe"])
@@ -521,7 +521,16 @@ def test_snapshot_provenance_supports_commit_and_local_cache_ref(tmp_path, modul
 
 
 @pytest.mark.parametrize("routing", ["zipf", "balanced"])
-def test_result_validation_and_comparison(tmp_path, modules, routing):
+@pytest.mark.parametrize(
+    "devices,timer,wrong_timer",
+    [
+        (1, "graph_events", "graph_events_rank_max"),
+        (8, "graph_events_rank_max", "graph_events"),
+    ],
+)
+def test_result_validation_and_comparison(
+    tmp_path, modules, routing, devices, timer, wrong_timer
+):
     _, runner = modules
     expected = {"prefill_4k": [{"query_len": 4096}]}
     path = tmp_path / "prefill.json"
@@ -529,7 +538,7 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
         "finite": True,
         "routing": routing,
         "latency_us": {
-            "timer": "graph_events_rank_max",
+            "timer": timer,
             "median": 100,
             "count": 100,
             "samples_us": [100] * 100,
@@ -542,17 +551,22 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
                 "case": "prefill_4k",
                 "requests": expected["prefill_4k"],
                 "median_us": 100,
-                "ranks": [rank] * 8,
+                "ranks": [rank] * devices,
             }
         ],
     )
-    metrics = runner.read_measurements(path, expected, 8, routing=routing)
+    metrics = runner.read_measurements(path, expected, devices, routing=routing)
     wrong_routing = "balanced" if routing == "zipf" else "zipf"
     with pytest.raises(ValueError, match="rank evidence"):
-        runner.read_measurements(path, expected, 8, routing=wrong_routing)
+        runner.read_measurements(path, expected, devices, routing=wrong_routing)
     with pytest.raises(ValueError, match="rank count"):
         runner.read_measurements(path, expected, 4)
-    baseline = {"schema_version": 1, "config": {"devices": 8}, "metrics": metrics}
+    rows = json.loads(path.read_text())
+    rows[0]["ranks"][-1]["latency_us"]["timer"] = wrong_timer
+    runner.write_json(path, rows)
+    with pytest.raises(ValueError, match="rank evidence"):
+        runner.read_measurements(path, expected, devices, routing=routing)
+    baseline = {"schema_version": 1, "config": {"devices": devices}, "metrics": metrics}
     result = runner.assess(baseline, baseline)
     assert result["status"] == "pass"
     assert runner.assess({**baseline, "config": None}, baseline) == {

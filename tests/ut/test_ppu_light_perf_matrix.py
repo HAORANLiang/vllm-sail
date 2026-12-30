@@ -309,12 +309,13 @@ def test_capture_requires_same_run_wheels(selector, tmp_path):
     assert all(job["capture_cases"] for job in jobs)
 
 
+@pytest.mark.parametrize("tp", [1, 8])
 @pytest.mark.parametrize(
     "capture, grouped, count",
     [(False, False, 2), (True, False, 6), (True, True, 1), (False, True, 1)],
 )
 def test_nightly_passes_exact_matrix_without_second_selector_install(
-    selector, tmp_path, capture, grouped, count
+    selector, tmp_path, capture, grouped, count, tp
 ):
     workflows = ROOT / ".github/workflows"
     nightly = yaml.safe_load((workflows / "ppu-accuracy-nightly.yaml").read_text())[
@@ -344,10 +345,21 @@ def test_nightly_passes_exact_matrix_without_second_selector_install(
         == "${{ needs.select.outputs.light_perf_matrix }}"
     )
     assert worker["env"]["LIGHT_PERF_MATRIX"] == "${{ inputs.light_perf_matrix }}"
+    policy = yaml.safe_load((tmp_path / POLICY).read_text())
+    if tp == 1:
+        recipe_path = tmp_path / policy["recipe"]
+        recipe = yaml.safe_load(recipe_path.read_text())
+        recipe["ppu"]["topology"]["devices_per_node"] = 1
+        flags = recipe["model"]["base_args"]
+        flags[flags.index("--tensor-parallel-size") + 1] = "1"
+        recipe_path.write_text(yaml.safe_dump(recipe))
+        del policy["tiers"]["fast_sanity"]
     if grouped:
-        policy = yaml.safe_load((tmp_path / POLICY).read_text())
         policy["tiers"]["light_perf"]["group_by_topology"] = True
-        (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    if tp == 1:
+        # The trusted PR selector validates every policy before filtering by tier.
+        assert not selector.build_recipe_matrix("", repo_root=tmp_path)["include"]
     ci = tmp_path / "scripts/ci"
     ci.mkdir(parents=True)
     for name in ("ppu_e2e_select.py", "ppu_recipe.py"):
@@ -372,6 +384,7 @@ def test_nightly_passes_exact_matrix_without_second_selector_install(
     values = dict(line.split("=", 1) for line in out.read_text().splitlines())
     matrix = json.loads(values["light_perf_matrix"])
     assert len(matrix["include"]) == count
+    assert all(job["ppu_count"] == tp for job in matrix["include"])
     assert values["light_perf_keys"].split(",") == [e["key"] for e in matrix["include"]]
     assert matrix == selector.build_recipe_matrix(
         SLUG, "light_perf", repo_root=tmp_path, capture_baseline=capture
